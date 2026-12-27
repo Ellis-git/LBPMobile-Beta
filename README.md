@@ -16,21 +16,13 @@ source tree.
 
 ## Why there is no macOS or MacBook in this project
 
-Building for iOS normally means Xcode on a Mac. **I don't have a Mac or a
-MacBook**, so instead this project uses an **unofficial toolchain** that
-cross-builds the whole game on Windows:
+**I'm too poor to buy one :I and running it as a virtual machine lags my PC.**
 
-- **LLVM clang** targets `arm64-apple-ios16.0` directly and **ld64.lld** links
-  the Mach-O binaries — no Xcode compiler involved at any step.
-- The **iPhoneOS SDK comes from the theos project**, not from Xcode.
-- **Vulkan reaches Metal** through a statically linked **MoltenVK**, so there
-  is no loader or framework to embed.
-- Signing is **ad-hoc with zsign** instead of Apple's `codesign`.
-
-What this means in practice: the IPA installs through sideload tools only.
-App Store / TestFlight would need Apple-trusted signatures that can only be
-created on macOS — this toolchain builds and links fine, it just cannot produce
-those signatures.
+So the whole game is cross-built on Windows with an unofficial toolchain
+instead — LLVM clang targeting `arm64-apple-ios16.0`, the theos iPhoneOS SDK,
+MoltenVK for Vulkan→Metal, and ad-hoc zsign signing instead of Apple's
+`codesign`. The IPA installs through sideload tools only; App Store /
+TestFlight would need Apple-trusted signatures created on macOS.
 
 ## What you actually need to build
 
