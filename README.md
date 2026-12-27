@@ -26,7 +26,7 @@ source tree.
 
 ## Why there is no macOS or MacBook in this project
 
-**I'm too poor to buy one :I and running MACOS as a virtual machine lags my PC.**
+**I'm too poor to buy one (#_-) and running MACOS as a virtual machine lags my PC.**
 
 So the whole game is cross-built on Windows with an unofficial toolchain
 instead — LLVM clang targeting `arm64-apple-ios16.0`, the theos iPhoneOS SDK,
