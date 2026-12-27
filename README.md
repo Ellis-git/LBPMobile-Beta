@@ -19,7 +19,7 @@ source tree.
 - Gameplay: untested❌️
 - The Pod: untested❌️ (passed on Android✅️)
 - local/online co-op: untested❌️
-- community level: untested❌️
+- community levels: untested❌️
 - Launcher Ui: untested❌️ (passed on Android✅️)
 - DLC: untested❌️
 - 60fps: untested❌️
