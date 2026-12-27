@@ -16,12 +16,12 @@ source tree.
 
 ## Results 
 
-- Install ipa on iPhone: untested❌️
+- Install ipa on iPhone/ipad: passed✅️
 - Gameplay: untested❌️
 - The Pod: untested❌️ (passed on Android✅️)
 - local/online co-op: untested❌️
 - community levels: untested❌️
-- Launcher Ui: It needs Fix⚠️
+- Launcher Ui: It needs Fix🔨
 - DLC: untested❌️
 - 60fps: untested❌️
 
