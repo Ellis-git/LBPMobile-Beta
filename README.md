@@ -16,6 +16,7 @@ source tree.
 
 ## Results 
 
+- Install ipa on iPhone: untested❌️
 - Gameplay: untested❌️
 - The Pod: untested❌️ (passed on Android✅️)
 - local/online co-op: untested❌️
