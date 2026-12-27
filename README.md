@@ -14,6 +14,16 @@ source tree.
 - Sideload-installable (AltStore / Sideloadly / LiveContainer). Not
   App-Store-ready — see below.
 
+## Results 
+
+- Gameplay: untested❌️
+- The Pod: untested❌️ (passed on Android✅️)
+- local/online co-op: untested❌️
+- community level: untested❌️
+- Launcher Ui: untested❌️ (passed on Android✅️)
+- DLC: untested❌️
+- 60fps: untested❌️
+
 ## Why there is no macOS or MacBook in this project
 
 **I'm too poor to buy one :I and running MACOS as a virtual machine lags my PC.**
