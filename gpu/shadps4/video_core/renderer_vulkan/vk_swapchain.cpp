@@ -19,6 +19,9 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/buffer_cache/lbppc_drawpos.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
 #ifdef _WIN32
 #include <cstring>
 #include <windows.h>
@@ -211,9 +214,12 @@ void Swapchain::Create(u32 width_, u32 height_) {
     width = width_;
     height = height_;
     needs_recreation = false;
-    paused = false;
 
     Destroy();
+    if (surface_lost || !surface) {
+        needs_recreation = true;
+        return;
+    }
 
     // lbppc: LBPPC_PRESENT=dxgi or gdi (test): present without a Vulkan swapchain from the start.
     if (!host_present) {
@@ -227,12 +233,8 @@ void Swapchain::Create(u32 width_, u32 height_) {
         return;
     }
 
-    SetSurfaceProperties();
-    if (extent.width == 0 || extent.height == 0) {
-        // lbppc (#114): minimized since Recreate looked: no swapchain is possible now (a refused one would
-        // also switch to the DXGI present path for good). Made when the window has pixels again.
-        swapchain = vk::SwapchainKHR{};
-        paused = needs_recreation = true;
+    if (!SetSurfaceProperties()) {
+        needs_recreation = true;
         return;
     }
 
@@ -269,6 +271,12 @@ void Swapchain::Create(u32 width_, u32 height_) {
     auto [swapchain_result, chain] = TestRefused() ? vk::ResultValue<vk::SwapchainKHR>{vk::Result::eErrorFormatNotSupported, vk::SwapchainKHR{}}
                                                    : instance.GetDevice().createSwapchainKHR(swapchain_info);
     if (swapchain_result != vk::Result::eSuccess) {
+        if (swapchain_result == vk::Result::eErrorSurfaceLostKHR) {
+            LOG_WARNING(Render_Vulkan, "Android presentation surface was lost while creating the swapchain");
+            surface_lost = true;
+            needs_recreation = true;
+            return;
+        }
         chain = CreateFallback(swapchain_info, swapchain_result);
         if (!chain) {
             // Every Vulkan swapchain refused (AMD's Windows 10 driver): the frames go out another way.
@@ -395,46 +403,54 @@ vk::SwapchainKHR Swapchain::CreateFallback(vk::SwapchainCreateInfoKHR info, vk::
 void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
-    if (!SurfaceHasSize()) {
-        // lbppc (#114): a minimized window (exclusive fullscreen that lost the focus): the old swapchain and the
-        // frames stay. Intel's driver refuses 0 x 0; the game then went on at 1 x 1 through DXGI and stopped on a
-        // frame image without a height.
-        if (!paused) {
-            std::printf("Present: the window has no pixels (minimized): nothing is shown until it has\n");
-            std::fflush(stdout);
+#ifdef __ANDROID__
+    if (surface_lost) {
+        Destroy();
+        if (!RecreateSurface()) {
+            needs_recreation = true;
+            return;
         }
-        paused = needs_recreation = true;
-        return;
+        FindPresentFormat();
+        FindPresentMode();
+        ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
+                                                      : surface_format.format);
+        LOG_INFO(Render_Vulkan, "Recreated Android Vulkan surface");
     }
+#endif
     Create(width_, height_);
 }
 
-bool Swapchain::PresentModeChanged() const {
-    // host_present (DXGI/GDI) keeps its own mode; a size of 0 (minimized) waits until the window is back.
-    return !host_present && width != 0 && height != 0 && BbSettings::PresentMode() != requested_present_mode;
-}
-
-void Swapchain::UpdatePresentMode() {
-    const std::string before = vk::to_string(present_mode);
-    FindPresentMode();
-    std::printf("V-Sync: %s (present mode %s -> %s)\n", BbSettings::VsyncOn() ? "on" : "off", before.c_str(),
-                vk::to_string(present_mode).c_str());
-    std::fflush(stdout);
-    Recreate(width, height);
-}
-
-bool Swapchain::SurfaceHasSize() const {
-#ifdef _WIN32
-    if (host_present) {
-        RECT client{};
-        return !GetClientRect(host_present->hwnd, &client) ||
-               (client.right > client.left && client.bottom > client.top);
+bool Swapchain::RecreateSurface() {
+#ifdef __ANDROID__
+    if (surface) {
+        instance.GetInstance().destroySurfaceKHR(surface);
+        surface = vk::SurfaceKHR{};
     }
+
+    VkSurfaceKHR native_surface{};
+    if (!SDL_Vulkan_CreateSurface(window.GetSDLWindow(),
+                                  static_cast<VkInstance>(instance.GetInstance()), nullptr,
+                                  &native_surface)) {
+        LOG_WARNING(Render_Vulkan, "Android surface is not ready for Vulkan recreation: {}",
+                    SDL_GetError());
+        return false;
+    }
+    surface = vk::SurfaceKHR{native_surface};
+
+    const auto [formats_result, formats] =
+        instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
+    if (formats_result != vk::Result::eSuccess || formats.empty()) {
+        LOG_WARNING(Render_Vulkan, "New Android surface is not queryable yet: {}",
+                    vk::to_string(formats_result));
+        instance.GetInstance().destroySurfaceKHR(surface);
+        surface = vk::SurfaceKHR{};
+        return false;
+    }
+    surface_lost = false;
+    return true;
+#else
+    return false;
 #endif
-    const auto [result, capabilities] =
-        instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
-    return result != vk::Result::eSuccess ||
-           (capabilities.currentExtent.width != 0 && capabilities.currentExtent.height != 0);
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -455,8 +471,8 @@ void Swapchain::SetHDR(bool hdr) {
 }
 
 bool Swapchain::AcquireNextImage() {
-    if (paused) {
-        return false; // out of date, or none: the presenter makes it again first
+    if (needs_recreation || !swapchain) {
+        return false;
     }
     if (host_present) {
         return AcquireHostImage();
@@ -474,10 +490,16 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eSuccess:
         break;
     case vk::Result::eSuboptimalKHR:
-    case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
+        break;
+    case vk::Result::eErrorSurfaceLostKHR:
+        needs_recreation = true;
+#ifdef __ANDROID__
+        surface_lost = true;
+        LOG_WARNING(Render_Vulkan, "Android presentation surface was lost while acquiring an image");
+#endif
         break;
     default:
         LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
@@ -525,6 +547,14 @@ bool Swapchain::Present(vk::Queue queue, u64 present_id) {
     }
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
+    } else if (result == vk::Result::eErrorSurfaceLostKHR) {
+        needs_recreation = true;
+#ifdef __ANDROID__
+        surface_lost = true;
+        LOG_WARNING(Render_Vulkan, "Android presentation surface was lost while presenting");
+#else
+        ASSERT_MSG(false, "Swapchain presentation failed: {}", vk::to_string(result));
+#endif
     } else {
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
@@ -611,9 +641,8 @@ void Swapchain::FindPresentMode() {
 
     // bbport: VRR needs V-Sync (FIFO): with Mailbox the display does not follow the game's
     // frames on every driver. The frame cap keeps it below the refresh rate (GetFrameLimit).
-    // lbppc: otherwise BB_PRESENT_MODE, otherwise the menu's V-Sync (BbSettings::PresentMode).
-    const auto requested_mode = BbSettings::PresentMode();
-    requested_present_mode = requested_mode;
+    const auto requested_mode =
+        EmulatorSettings.IsVrr() ? std::string{"Fifo"} : EmulatorSettings.GetPresentMode();
     if (EmulatorSettings.IsVrr()) {
         std::printf("VRR: V-Sync (FIFO), frame cap %u FPS (display %u Hz)\n",
                     EmulatorSettings.GetFrameLimit(), BbDisplayRefreshHz());
@@ -625,27 +654,31 @@ void Swapchain::FindPresentMode() {
     } else if (requested_mode == "Immediate") {
         present_mode = vk::PresentModeKHR::eImmediate;
     } else {
-        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.", requested_mode);
+        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.",
+                  EmulatorSettings.GetPresentMode());
         present_mode = vk::PresentModeKHR::eMailbox;
     }
 
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
-        // FIFO is guaranteed to be supported by the Vulkan spec. lbppc: V-Sync off without Immediate (some drivers):
-        // Mailbox, which at least does not wait for the display.
-        const bool mailbox = present_mode == vk::PresentModeKHR::eImmediate &&
-                             std::ranges::find(modes, vk::PresentModeKHR::eMailbox) != modes.cend();
-        const auto fallback = mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
+        // FIFO is guaranteed to be supported by the Vulkan spec.
+        constexpr auto fallback = vk::PresentModeKHR::eFifo;
         LOG_WARNING(Render, "Requested present mode {} is not supported, falling back to {}.",
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;
     }
 }
 
-void Swapchain::SetSurfaceProperties() {
+bool Swapchain::SetSurfaceProperties() {
     const auto [capabilities_result, capabilities] =
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
-    ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
-               "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
+    if (capabilities_result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Failed to query surface capabilities: {}",
+                    vk::to_string(capabilities_result));
+#ifdef __ANDROID__
+        surface_lost = capabilities_result == vk::Result::eErrorSurfaceLostKHR;
+#endif
+        return false;
+    }
 
     extent = capabilities.currentExtent;
     if (capabilities.currentExtent.width == std::numeric_limits<u32>::max()) {
@@ -674,6 +707,7 @@ void Swapchain::SetSurfaceProperties() {
     if (!(capabilities.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eOpaque)) {
         composite_alpha = vk::CompositeAlphaFlagBitsKHR::eInherit;
     }
+    return true;
 }
 
 void Swapchain::Destroy() {
@@ -698,6 +732,7 @@ void Swapchain::Destroy() {
             PresentTiming::Forget(swapchain);
         }
         device.destroySwapchainKHR(swapchain);
+        swapchain = vk::SwapchainKHR{};
     }
 
     for (const auto& sem : image_acquired) {
@@ -709,6 +744,9 @@ void Swapchain::Destroy() {
 
     image_acquired.clear();
     present_ready.clear();
+    images.clear();
+    image_count = 0;
+    image_index = 0;
 }
 
 void Swapchain::RefreshSemaphores() {

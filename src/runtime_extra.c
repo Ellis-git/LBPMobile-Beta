@@ -163,8 +163,6 @@ static ABI int32_t error_dialog_open(const int32_t *param) {
 static ABI int32_t dialog_ready(void) { return 1; }
 typedef struct { int32_t mode, result, button; uint8_t rest[60]; } SaveDialogResult;
 int runtime_save_dialog_result(unsigned char *out); /* runtime_services.c (merge M-R8: the save list) */
-void runtime_save_dialog_close(void); /* runtime_services.c: a progress bar runs until closed (ticket #145) */
-static ABI int32_t save_dialog_close(const void *param) { (void)param; runtime_save_dialog_close(); return ORBIS_OK; }
 static ABI int32_t save_dialog_result(SaveDialogResult *result) {
     if (result && runtime_save_dialog_result((unsigned char *)result)) return ORBIS_OK; /* the list's answer */
     if (result) { result->result=0; result->button=0; }
@@ -239,7 +237,7 @@ typedef struct { pthread_mutex_t lock; pthread_cond_t changed; uint64_t pattern;
 static ABI int32_t flag_create(EventFlag **out,const char *name,uint32_t attr,uint64_t pattern,const void *opt) {
     (void)attr; (void)opt;
     if (!out) return KERNEL_EINVAL;
-    EventFlag *f=calloc(1,sizeof(*f));
+    EventFlag *f=runtime_low_calloc(1,sizeof(*f));
     if (!f) return KERNEL_ENOMEM;
     pthread_mutex_init(&f->lock,NULL);
     pthread_cond_init(&f->changed,NULL);
@@ -351,7 +349,7 @@ static int32_t sem_fail(int host_errno) {
 static ABI int32_t sem_init_guest(Sem **sem,int32_t shared,uint32_t value) {
     (void)shared;
     if (!sem) return sem_fail(EINVAL);
-    Sem *s=calloc(1,sizeof(*s));
+    Sem *s=runtime_low_calloc(1,sizeof(*s));
     if (!s) return sem_fail(ENOMEM);
     pthread_mutex_init(&s->lock,NULL);
     pthread_cond_init(&s->posted,NULL);
@@ -363,7 +361,7 @@ static ABI int32_t sem_destroy_guest(Sem **sem) {
     if (!sem || !*sem) return sem_fail(EINVAL);
     pthread_cond_destroy(&(*sem)->posted);
     pthread_mutex_destroy(&(*sem)->lock);
-    free(*sem);
+    runtime_low_free(*sem);
     *sem=NULL;
     return 0;
 }
@@ -584,7 +582,7 @@ static ABI int32_t jpeg_encode(void *handle,const JpegEncodeParam *param,JpegOut
     if ((format!=JPEG_RGBA && format!=JPEG_BGRA && format!=JPEG_YUYV && format!=JPEG_Y8) || pitch<need)
         return JPEG_ENC_INVALID_PARAM;
     const int components=format==JPEG_Y8 ? 1 : 3;
-    uint8_t *packed=malloc((size_t)w*h*(size_t)components);
+    uint8_t *packed=runtime_low_malloc((size_t)w*h*(size_t)components);
     if (!packed) return JPEG_ENC_FAILED;
     for (uint32_t y=0;y<h;++y) {
         const uint8_t *row=(const uint8_t *)param->image+(uint64_t)y*pitch;
@@ -611,7 +609,7 @@ static ABI int32_t jpeg_encode(void *handle,const JpegEncodeParam *param,JpegOut
     uint32_t written=0;
     const int ok=jpeg_codec_encode(packed,(int)w,(int)h,components,jpeg_quality(param->compression_ratio),
                                    param->jpeg,param->jpeg_size,&written);
-    free(packed);
+    runtime_low_free(packed);
     if (!ok) {
         note_once(&jpeg_seen,"JPEG: a picture did not fit the game's buffer, even at low quality");
         return JPEG_ENC_FAILED;
@@ -892,6 +890,44 @@ enum { FIBER_SIGNATURE0=0xdef1649c, FIBER_SIGNATURE1=0xb37592a0, FIBER_OPT_SIGNA
 enum { FIBER_RUN=1, FIBER_IDLE=2, FIBER_TERMINATED=3 };
 typedef void (ABI *FiberEntry)(uint64_t arg_on_initialize,uint64_t arg_on_run);
 typedef struct HostFiber HostFiber;
+#if !defined(_WIN32) && defined(__x86_64__)
+typedef struct {
+    uint64_t rbx, rbp, r12, r13, r14, r15;
+    uintptr_t rsp, rip;
+    uint32_t mxcsr;
+    uint16_t x87_control;
+    uint16_t reserved;
+} FiberContext;
+
+static void fiber_context_switch(FiberContext *from, const FiberContext *to) {
+    __asm__ volatile(
+        "movq %%rbx, 0(%%rdi)\n\t"
+        "movq %%rbp, 8(%%rdi)\n\t"
+        "movq %%r12, 16(%%rdi)\n\t"
+        "movq %%r13, 24(%%rdi)\n\t"
+        "movq %%r14, 32(%%rdi)\n\t"
+        "movq %%r15, 40(%%rdi)\n\t"
+        "stmxcsr 64(%%rdi)\n\t"
+        "fnstcw 68(%%rdi)\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rsp, 48(%%rdi)\n\t"
+        "movq %%rax, 56(%%rdi)\n\t"
+        "movq 48(%%rsi), %%rsp\n\t"
+        "movq 0(%%rsi), %%rbx\n\t"
+        "movq 8(%%rsi), %%rbp\n\t"
+        "movq 16(%%rsi), %%r12\n\t"
+        "movq 24(%%rsi), %%r13\n\t"
+        "movq 32(%%rsi), %%r14\n\t"
+        "movq 40(%%rsi), %%r15\n\t"
+        "ldmxcsr 64(%%rsi)\n\t"
+        "fldcw 68(%%rsi)\n\t"
+        "jmp *56(%%rsi)\n\t"
+        "1:\n\t"
+        :
+        : "D"(from), "S"(to)
+        : "rax", "memory");
+}
+#endif
 typedef struct {
     uint32_t magic_start, state;
     FiberEntry entry;
@@ -916,8 +952,14 @@ typedef struct {
 } FiberInfo;
 struct HostFiber {
     GuestFiber *guest;
+#ifdef _WIN32
     void *native;      /* the Win32 fiber */
     void *return_to;   /* the thread's own fiber that ran it, for sceFiberReturnToThread */
+#elif defined(__x86_64__)
+    FiberContext native;
+    FiberContext return_to;
+    void *stack;
+#endif
     uint64_t arg_on_run, arg_on_return;
 };
 static __thread HostFiber *current_fiber;
@@ -939,6 +981,20 @@ static void WINAPI fiber_start(void *param) {
     fflush(stderr);
     _Exit(23);
 }
+#elif defined(__x86_64__)
+static void fiber_start_returned(void) {
+    HostFiber *f=current_fiber;
+    fprintf(stderr,"STOP: fiber '%s' returned from its entry function\n",
+            f ? f->guest->name : "(unknown)");
+    fflush(stderr);
+    _Exit(23);
+}
+static void fiber_start(void) {
+    HostFiber *f=current_fiber;
+    if (!f) _Exit(23);
+    f->guest->entry(f->guest->arg_on_initialize,f->arg_on_run);
+    fiber_start_returned();
+}
 #endif
 static ABI int32_t fiber_init(GuestFiber *fiber,const char *name,FiberEntry entry,uint64_t arg_on_initialize,
                               void *addr_context,uint64_t size_context,const uint32_t *opt,uint32_t build_version) {
@@ -948,12 +1004,41 @@ static ABI int32_t fiber_init(GuestFiber *fiber,const char *name,FiberEntry entr
     if (opt && *opt!=FIBER_OPT_SIGNATURE) return FIBER_INVALID;
     if (addr_context && size_context<512) return FIBER_RANGE;
 #ifdef _WIN32
-    HostFiber *host=calloc(1,sizeof(*host));
+    HostFiber *host=runtime_low_calloc(1,sizeof(*host));
     if (!host) return FIBER_RANGE;
     host->guest=fiber;
     /* The game's context size plus room for host code (the runtime, the GPU layer, Windows). */
     host->native=CreateFiberEx(0,(SIZE_T)size_context+2*1024*1024,FIBER_FLAG_FLOAT_SWITCH,fiber_start,host);
-    if (!host->native) { free(host); return FIBER_RANGE; }
+    if (!host->native) { runtime_low_free(host); return FIBER_RANGE; }
+    memset(fiber,0,sizeof(*fiber));
+    fiber->magic_start=FIBER_SIGNATURE0;
+    fiber->magic_end=FIBER_SIGNATURE1;
+    fiber->state=FIBER_IDLE;
+    fiber->entry=entry;
+    fiber->arg_on_initialize=arg_on_initialize;
+    fiber->addr_context=addr_context;
+    fiber->size_context=size_context;
+    snprintf(fiber->name,sizeof(fiber->name),"%s",name);
+    fiber->host=host;
+    fiber->context_start=addr_context;
+    fiber->context_end=addr_context ? (uint8_t *)addr_context+size_context : NULL;
+    return ORBIS_OK;
+#elif defined(__x86_64__)
+    const size_t stack_extra=2*1024*1024;
+    if (size_context>SIZE_MAX-stack_extra) return FIBER_RANGE;
+    HostFiber *host=runtime_low_calloc(1,sizeof(*host));
+    if (!host) return FIBER_RANGE;
+    const size_t stack_size=(size_t)size_context+stack_extra;
+    host->stack=runtime_low_calloc(1,stack_size);
+    if (!host->stack) { runtime_low_free(host); return FIBER_RANGE; }
+    host->guest=fiber;
+    __asm__ volatile("stmxcsr %0\n\tfnstcw %1"
+                     : "=m"(host->native.mxcsr), "=m"(host->native.x87_control));
+    uintptr_t stack_top=((uintptr_t)host->stack+stack_size)&~(uintptr_t)15;
+    stack_top-=sizeof(uintptr_t);
+    *(uintptr_t *)stack_top=(uintptr_t)fiber_start_returned;
+    host->native.rsp=stack_top;
+    host->native.rip=(uintptr_t)fiber_start;
     memset(fiber,0,sizeof(*fiber));
     fiber->magic_start=FIBER_SIGNATURE0;
     fiber->magic_end=FIBER_SIGNATURE1;
@@ -969,8 +1054,7 @@ static ABI int32_t fiber_init(GuestFiber *fiber,const char *name,FiberEntry entr
     return ORBIS_OK;
 #else
     (void)arg_on_initialize;
-    fputs("STOP: fibers are implemented on Windows only\n",stderr);
-    exit(21);
+    return FIBER_PERMISSION;
 #endif
 }
 static ABI int32_t fiber_finalize(GuestFiber *fiber) {
@@ -980,8 +1064,10 @@ static ABI int32_t fiber_finalize(GuestFiber *fiber) {
     if (fiber->state!=FIBER_IDLE) return FIBER_STATE;
 #ifdef _WIN32
     DeleteFiber(fiber->host->native);
+#elif defined(__x86_64__)
+    runtime_low_free(fiber->host->stack);
 #endif
-    free(fiber->host);
+    runtime_low_free(fiber->host);
     fiber->host=NULL;
     fiber->state=FIBER_TERMINATED;
     fiber->magic_start=0;
@@ -1008,6 +1094,16 @@ static ABI int32_t fiber_run(GuestFiber *fiber,uint64_t arg_on_run_to,uint64_t *
     fiber->state=FIBER_IDLE;
     if (arg_on_return) *arg_on_return=f->arg_on_return;
     return ORBIS_OK;
+#elif defined(__x86_64__)
+    HostFiber *f=fiber->host;
+    f->arg_on_run=arg_on_run_to;
+    fiber->state=FIBER_RUN;
+    current_fiber=f;
+    fiber_context_switch(&f->return_to,&f->native);
+    current_fiber=NULL;
+    fiber->state=FIBER_IDLE;
+    if (arg_on_return) *arg_on_return=f->arg_on_return;
+    return ORBIS_OK;
 #else
     (void)arg_on_run_to; (void)arg_on_return;
     return FIBER_PERMISSION;
@@ -1021,6 +1117,11 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     f->arg_on_return=arg_on_return;
     SwitchToFiber(f->return_to);
     /* Run again (fiber_run set current_fiber and the argument on that thread). */
+    if (arg_on_run) *arg_on_run=f->arg_on_run;
+    return ORBIS_OK;
+#elif defined(__x86_64__)
+    f->arg_on_return=arg_on_return;
+    fiber_context_switch(&f->native,&f->return_to);
     if (arg_on_run) *arg_on_run=f->arg_on_run;
     return ORBIS_OK;
 #else
@@ -1144,7 +1245,7 @@ static const RuntimeExport exports[]={
     {"sceCompanionHttpdRegisterRequestCallback2",ok_void},
     {"sceErrorDialogInitialize",ok_void}, {"sceErrorDialogOpen",error_dialog_open}, {"sceErrorDialogTerminate",ok_void},
     {"sceErrorDialogUpdateStatus",dialog_finished},
-    {"sceSaveDataDialogClose",save_dialog_close}, {"sceSaveDataDialogGetResult",save_dialog_result},
+    {"sceSaveDataDialogClose",ok_void}, {"sceSaveDataDialogGetResult",save_dialog_result},
     {"sceSaveDataDialogIsReadyToDisplay",dialog_ready}, {"sceSaveDataDialogProgressBarSetValue",ok_void},
     {"sceSaveDataCheckBackupData",save_no_backup}, {"sceSaveDataRestoreBackupData",save_no_backup},
     {"sceSaveDataUmountWithBackup",save_umount_with_backup},

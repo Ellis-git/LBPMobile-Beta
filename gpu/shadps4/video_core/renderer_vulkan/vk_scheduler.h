@@ -18,6 +18,7 @@
 #include <thread>
 #include <queue>
 
+#include "common/polyfill_thread.h"
 #include "lbp3_toggles.h"
 #include "common/assert.h"
 #include "common/interval_set.h"

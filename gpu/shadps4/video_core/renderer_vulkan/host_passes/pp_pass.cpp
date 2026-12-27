@@ -15,7 +15,10 @@
 
 namespace Vulkan::HostPasses {
 
-void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format) {
+void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format,
+                                u32 descriptor_set_count, bool use_push_descriptors_) {
+    this->device = device;
+    use_push_descriptors = use_push_descriptors_;
     boost::container::static_vector<vk::DescriptorSetLayoutBinding, 2> bindings{
         {
             .binding = 0,
@@ -26,13 +29,25 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     };
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci{
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = use_push_descriptors ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                                      : vk::DescriptorSetLayoutCreateFlags{},
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
 
     desc_set_layout = Check<"create pp descriptor set layout">(
         device.createDescriptorSetLayoutUnique(desc_layout_ci));
+    if (!use_push_descriptors) {
+        const vk::DescriptorPoolSize pool_size{
+            .type = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = descriptor_set_count,
+        };
+        descriptor_pool = Check<"create pp descriptor pool">(device.createDescriptorPoolUnique({
+            .maxSets = descriptor_set_count,
+            .poolSizeCount = 1,
+            .pPoolSizes = &pool_size,
+        }));
+    }
 
     const vk::PushConstantRange push_constants{
         .stageFlags = vk::ShaderStageFlagBits::eFragment,
@@ -220,9 +235,27 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
+    const vk::DescriptorSet descriptor_set = [&] {
+        if (use_push_descriptors) {
+            return vk::DescriptorSet{};
+        }
+        auto [it, inserted] = descriptor_sets.try_emplace(&frame);
+        if (inserted) {
+            const vk::DescriptorSetLayout layout = *desc_set_layout;
+            const vk::DescriptorSetAllocateInfo alloc_info{
+                .descriptorPool = *descriptor_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &layout,
+            };
+            const auto result = device.allocateDescriptorSets(&alloc_info, &it->second);
+            ASSERT_MSG(result == vk::Result::eSuccess,
+                       "Failed to allocate pp descriptor set: {}", vk::to_string(result));
+        }
+        return it->second;
+    }();
     const std::array set_writes{
         vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE,
+            .dstSet = descriptor_set,
             .dstBinding = 0,
             .dstArrayElement = 0,
             .descriptorCount = 1,
@@ -230,6 +263,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             .pImageInfo = &image_info,
         },
     };
+    if (!use_push_descriptors) {
+        device.updateDescriptorSets(set_writes, {});
+    }
 
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
 
@@ -250,7 +286,12 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                              },
                          });
 
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
+    if (use_push_descriptors) {
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
+    } else {
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
+                                 descriptor_set, {});
+    }
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
 

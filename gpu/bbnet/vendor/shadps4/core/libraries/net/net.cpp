@@ -30,6 +30,7 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/net/net.h"
+#include "runtime_guestcall.hpp"
 #include "core/libraries/net/net_error.h"
 #include "core/libraries/net/net_log.h"
 #include "core/libraries/net/net_p2p.h"
@@ -2742,7 +2743,7 @@ struct OrbisNetThreadParam {
 
 void* PS4_SYSV_ABI NetThreadEntry(void* p) {
     const auto* param = static_cast<const OrbisNetThreadParam*>(p);
-    param->entry(param->arg);
+    runtime_call_guest(param->entry, param->arg);
     if ((param->flags & 1) != 0) {
         Kernel::posix_pthread_exit(nullptr);
     }

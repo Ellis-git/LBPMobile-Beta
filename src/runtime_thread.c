@@ -15,12 +15,18 @@
 #include <setjmp.h>
 #include <errno.h>
 #include <unistd.h>
+#include "arch_compat.h" /* BB_WRITE_FPU_STATE: ldmxcsr/fldcw on x86, no-op on arm64 */
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+#include "cpu/bbcpu.h"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/syscall.h>
 #include <sys/mman.h>
-#include <asm/prctl.h>
+#if defined(__x86_64__)
+#include <asm/prctl.h> /* arch_prctl(ARCH_SET_GS): x86-64 segment registers only */
+#endif
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define ATTR_MAGIC UINT32_C(0x41545452)
@@ -87,9 +93,20 @@ static void set_gs(void *base) {
 #define tls_block_alloc(size) _aligned_malloc(size,64)
 #else
 static void set_gs(void *base) {
+#if defined(__x86_64__)
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
+#else
+    /* arm64 has no FS/GS segment registers. The guest reads its TCB with `mov rax, gs:[0]`,
+       an x86-64 instruction this CPU cannot execute, so there is no segment to aim at the
+       block attach() just built; it stays allocated and filled, just unreferenced. */
+    (void)base;
+#endif
 }
+#ifdef __ANDROID__
+#define tls_block_alloc(size) runtime_low_aligned_alloc(size,64)
+#else
 #define tls_block_alloc(size) aligned_alloc(64,size)
+#endif
 #endif
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
 static void attach(GuestThread *t) {
@@ -100,16 +117,22 @@ static void attach(GuestThread *t) {
     memset(block,0,total);
     if (tls_filesz) memcpy(block,tls_template,tls_filesz);
     uint64_t *tcb=(uint64_t *)(block+offset);
-    static uint64_t dtv[3];
+    /* The DTV the TCB points at is host memory the guest can read too. */
+    static uint64_t *dtv;
+    if (!dtv) { dtv=runtime_low_calloc(3,sizeof(uint64_t));
+                if (!dtv) { fputs("Cannot allocate guest DTV\n",stderr); exit(1); } }
     tcb[0]=(uint64_t)(uintptr_t)tcb;         /* tcb_self */
     tcb[1]=(uint64_t)(uintptr_t)dtv;         /* tcb_dtv (static module only) */
     tcb[2]=(uint64_t)(uintptr_t)t;           /* tcb_thread */
     t->tls_block=block; t->tcb=tcb;
     set_gs(tcb);
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+    bbcpu_set_thread_pointer((uintptr_t)tcb);
+#endif
     current=t;
 }
 static GuestThread *new_thread(void) {
-    GuestThread *t=calloc(1,sizeof(*t));
+    GuestThread *t=runtime_low_calloc(1,sizeof(*t));
     if (!t) return NULL;
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     return t;
@@ -170,7 +193,7 @@ int32_t *runtime_errno(void) { return &guest_errno; }
 
 static ABI int32_t attr_init(ThreadAttr **out) {
     if (!out) return ERR(22);
-    ThreadAttr *a=calloc(1,sizeof(*a));
+    ThreadAttr *a=runtime_low_calloc(1,sizeof(*a));
     if (!a) return ERR(12);
     *a=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.inherit=4,.stack=DEFAULT_STACK,.guard=4096,.affinity=0x7f};
     pthread_mutex_lock(&lock); a->next=attributes; attributes=a; pthread_mutex_unlock(&lock);
@@ -184,7 +207,7 @@ static ABI int32_t attr_destroy(ThreadAttr **slot) {
     while (*link!=a) link=&(*link)->next;
     *link=a->next; a->magic=0;
     pthread_mutex_unlock(&lock);
-    free(a); *slot=NULL; return 0;
+    runtime_low_free(a); *slot=NULL; return 0;
 }
 static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
     ThreadAttr *a=find_attr(out);
@@ -256,7 +279,11 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
 static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
+#ifdef __APPLE__
+    pthread_setname_np(host); /* Darwin names only the calling thread */
+#else
     pthread_setname_np(pthread_self(),host);
+#endif
 }
 #ifdef _WIN32
 #define exit_setjmp(t) bb_setjmp((t)->exit_jump)
@@ -329,7 +356,10 @@ void runtime_guest_fp_state(void) {
         }
     }
     if (!mode) return;
-    __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(mxcsr), "m"(cw));
+    BB_WRITE_FPU_STATE(mxcsr, cw);
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+    bbcpu_set_fp_control(mxcsr,cw);
+#endif
 }
 static void *host_start(void *p) {
     GuestThread *t=p;
@@ -343,7 +373,14 @@ static void *host_start(void *p) {
     boost_named(t->name);
     watch_self();
     runtime_guest_fp_state();
-    if (!exit_setjmp(t)) t->result=t->entry(t->argument);
+    if (!exit_setjmp(t)) {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+        const uint64_t arg=(uint64_t)(uintptr_t)t->argument;
+        t->result=(void *)(uintptr_t)bbcpu_call((uintptr_t)t->entry,1,&arg);
+#else
+        t->result=t->entry(t->argument);
+#endif
+    }
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;

@@ -99,7 +99,10 @@ struct Writer {
 #endif
 #endif
 #ifndef LBPPC_CLEAR_PADDING
-#error "the pipeline cache needs __builtin_clear_padding (Clang 16 or GCC 11 and later)"
+    // bbport (Android): the NDK's clang has no __builtin_clear_padding.
+    // Leaving padding untouched only makes cache files less reproducible;
+    // the fields themselves are written exactly as on other platforms.
+    (void)value;
 #endif
     }
 

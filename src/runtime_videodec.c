@@ -74,17 +74,35 @@ static ABI int32_t videodec_create(const ConfigInfo *config, const ResourceInfo 
     if (!config || !resource || !out) return ERR_ARGUMENT_POINTER;
     if (config->this_size!=sizeof(*config) || resource->this_size!=sizeof(*resource)) return ERR_STRUCT_SIZE;
     const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_H264);
-    Decoder *d=calloc(1,sizeof(*d));
-    if (!codec || !d) { free(d); return ERR_API_FAIL; }
+    Decoder *d=runtime_low_calloc(1,sizeof(*d));
+    if (!codec || !d) { runtime_low_free(d); return ERR_API_FAIL; }
     d->codec=avcodec_alloc_context3(codec);
     d->packet=av_packet_alloc();
     d->frame=av_frame_alloc();
     d->nv12=av_frame_alloc();
     if (d->codec) d->codec->flags|=AV_CODEC_FLAG_COPY_OPAQUE; /* attached data follows its picture */
-    if (!d->codec || !d->packet || !d->frame || !d->nv12 || avcodec_open2(d->codec,codec,NULL)<0) {
-        avcodec_free_context(&d->codec); av_packet_free(&d->packet); av_frame_free(&d->frame); av_frame_free(&d->nv12);
-        free(d); return ERR_API_FAIL;
+    if (d->codec) {
+#if defined(__ANDROID__)
+        /* H.264 intro/cutscene decode was serial on Android. Slice threading uses a helper
+         * without the extra frame latency that frame threading would add to the game's API. */
+        d->codec->thread_count=2;
+        d->codec->thread_type=FF_THREAD_SLICE;
+#endif
     }
+    int opened=d->codec && d->packet && d->frame && d->nv12 ? avcodec_open2(d->codec,codec,NULL) : AVERROR(EINVAL);
+#if defined(__ANDROID__)
+    if (opened<0 && d->codec && d->packet && d->frame && d->nv12) {
+        /* Some H.264 builds are configured without slice threading. Keep decode working. */
+        d->codec->thread_count=1;
+        d->codec->thread_type=0;
+        opened=avcodec_open2(d->codec,codec,NULL);
+    }
+#endif
+    if (opened<0) {
+        avcodec_free_context(&d->codec); av_packet_free(&d->packet); av_frame_free(&d->frame); av_frame_free(&d->nv12);
+        runtime_low_free(d); return ERR_API_FAIL;
+    }
+    fprintf(stderr,"Video decoder: H.264 threads=%d type=%d\n",d->codec->active_thread_type ? d->codec->thread_count : 1,d->codec->active_thread_type);
     out->this_size=sizeof(*out); out->handle=d; out->version=1;
     return 0;
 }
@@ -176,7 +194,7 @@ static ABI int32_t videodec_delete(Ctrl *ctrl) {
     if (!d) return ERR_HANDLE;
     avcodec_free_context(&d->codec); av_packet_free(&d->packet); av_frame_free(&d->frame); av_frame_free(&d->nv12);
     sws_freeContext(d->sws);
-    free(d);
+    runtime_low_free(d);
     ctrl->handle=NULL;
     return 0;
 }

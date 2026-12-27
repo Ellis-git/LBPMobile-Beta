@@ -116,7 +116,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
     for (IR::Block* block : program.blocks) {
-        const bool is_uniform = std::ranges::contains(uniform_blocks, block);
+        const bool is_uniform = std::find(uniform_blocks.begin(), uniform_blocks.end(), block) != uniform_blocks.end();
         const auto push_worklist = [&](IR::Inst& inst) {
             if (is_uniform) {
                 worklist.push_back(&inst);
@@ -138,7 +138,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
                 IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
                 if (ballot == nullptr ||
-                    std::ranges::contains(uniform_blocks, ballot->GetParent())) {
+                    std::find(uniform_blocks.begin(), uniform_blocks.end(), ballot->GetParent()) != uniform_blocks.end()) {
                     worklist.push_back(&inst);
                 }
             }

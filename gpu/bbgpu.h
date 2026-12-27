@@ -23,6 +23,12 @@ void bbnet_configure(const char *system, const char *serial, const char *title, 
 void bbnet_initialize(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int bbgpu_init(const BbGpuConfig *config);
+#if defined(__ANDROID__) || defined(__APPLE__)
+/* Run the game while SDL's main thread owns the window and event pump (Android's
+ * SDL_main; on iOS the same split keeps UIKit happy - window creation off the main
+ * thread is rejected there). */
+int bbgpu_android_run_game(int (*game_main)(int, char **), int argc, char **argv);
+#endif
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */
@@ -35,22 +41,13 @@ void bbgpu_report_compiles(void);
 void bbgpu_set_flip_rate(int rate);
 /* lbppc: the frame limit (BB_FPS_LIMIT) while the game runs, in frames per second; 0 lifts it. */
 void bbgpu_set_frame_limit(unsigned fps);
-/* lbppc: the game's text dialog (sceImeDialog) on the on-screen keyboard (gpu/shim/osk_overlay.h). Text is UTF-16 and
- * NUL-terminated (NULL: none); player is the typing player (0..3). */
-typedef struct BbKeyboardRequest {
-    const uint16_t *title, *text, *placeholder;
-    uint32_t max_length, enter_label;
-    int32_t player, multiline, password;
-} BbKeyboardRequest;
-/* Puts the keyboard up; its id, or 0 when there is no game window or no overlay to draw it. */
-uint64_t bbgpu_keyboard_show(const BbKeyboardRequest *request);
-/* 0 while it is up; 1 confirmed: the answer in out (at most max units and then a NUL: out holds max + 1), its length in
- * *length; 2 cancelled. Once per answer. */
-int bbgpu_keyboard_poll(uint64_t id, uint16_t *out, uint32_t max, uint32_t *length);
-/* Takes it down without an answer (the game aborted or ended the dialog). */
-void bbgpu_keyboard_close(uint64_t id);
-/* 1 while the in-game settings menu or the on-screen keyboard is up: the game's pad input is held neutral. Takes no
- * lock (the pad reader asks it under its own). */
+/* Keyboard text entry through the game window (IME dialog). begin returns 0 when
+ * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
+int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
+int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
+/* lbppc: ends the text entry: accept (Cross) or cancel (Circle), from the pad reader. */
+void bbgpu_text_input_finish(int accept);
+/* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
 /* lbppc: joins the newest invitation waiting (bbport_invite.h), from LBP3's own prompt; 0 when none. Any
  * thread. */

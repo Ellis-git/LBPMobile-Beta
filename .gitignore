@@ -39,7 +39,10 @@ __pycache__/
 
 # IDE and session-local
 .idea/
-.vscode/
+.vscode/*
+# ... except the shared build tasks (ios/README.md)
+!.vscode/tasks.json
+!.vscode/settings.json
 
 # Build and runtime leftovers (from the Bloodborne port)
 /out
@@ -61,3 +64,11 @@ lbppc.ini
 bbport.ini
 frame_rate_history.txt
 /upscalers.ini
+
+# iOS cross-build output (ios/README.md): dependencies and intermediates are
+# rebuilt on the spot, never committed
+/ios-build/
+/ios/prefix/
+/ios/build-deps/
+/ios/stamps/
+/ios/smoke/build/

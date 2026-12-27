@@ -6,6 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef __APPLE__
+// Darwin: uint64_t is unsigned long long while uintptr_t (VAddr) is unsigned long,
+// so the plain reinterpret_cast below would be ill-formed for integral T.
+#include <type_traits>
+#endif
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/types.h"
@@ -797,7 +802,15 @@ struct PM4CmdWriteData {
 
     template <typename T>
     T Address() const {
+#ifdef __APPLE__
+        if constexpr (std::is_integral_v<T>) {
+            return static_cast<T>(addr64);
+        } else {
+            return reinterpret_cast<T>(addr64);
+        }
+#else
         return reinterpret_cast<T>(addr64);
+#endif
     }
 };
 

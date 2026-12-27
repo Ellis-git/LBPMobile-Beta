@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/arch.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -320,7 +321,7 @@ void Scheduler::GuestWriterThread(std::stop_token stoken) {
         GuestWrite entry;
         {
             std::unique_lock lk{gw_mutex};
-            gw_cv.wait(lk, stoken, [this] { return !gw_queue.empty(); });
+            Common::CondvarWait(gw_cv, lk, stoken, [this] { return !gw_queue.empty(); });
             if (gw_queue.empty()) {
                 return; // stop requested
             }
@@ -413,7 +414,7 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             Lbp3Threads::Available() >= 12 ? 200 : 20);
         const auto spin_until = std::chrono::steady_clock::now() + spin_time;
         for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
-            __builtin_ia32_pause();
+            Common::SpinPause();
             // The clock is read every 256 pauses, not per iteration.
             if (!(spins & 255) &&
                 (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
@@ -424,7 +425,7 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         {
             std::unique_lock lk{recorder_mutex};
             recorder_sleeping = true;
-            recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
+            Common::CondvarWait(recorder_cv, lk, stoken, [this] { return !recorder_queue.empty(); });
             recorder_sleeping = false;
             if (recorder_queue.empty()) {
                 return; // stop requested
@@ -537,9 +538,6 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
-    if (auto* gpu_time = GpuFrameTime::Get(this)) {
-        gpu_time->OnBegin(current_cmdbuf); // lbppc (BB_FRAME_STATS): GPU busy time per frame
-    }
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -591,9 +589,6 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     SyncRecording();
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
-    if (auto* gpu_time = GpuFrameTime::Get(this)) {
-        gpu_time->OnEnd(current_cmdbuf); // the recorder is idle (SyncRecording), no render pass open
-    }
     Check(current_cmdbuf.end());
 
     // Queue operations of the submit callback (sparse binds), in queue order before this
@@ -669,8 +664,8 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         PendingOp op;
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops_cv.wait(lk, stoken,
-                                         [this] { return !priority_pending_ops.empty(); });
+            Common::CondvarWait(priority_pending_ops_cv, lk, stoken,
+                                [this] { return !priority_pending_ops.empty(); });
             if (stoken.stop_requested()) {
                 break;
             }

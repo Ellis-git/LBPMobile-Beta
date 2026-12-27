@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+﻿// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
@@ -9,7 +9,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
-#include <format>
+#include <fmt/format.h>
 #include <map>
 #include <mutex>
 #include <set>
@@ -1466,13 +1466,11 @@ void TextureCache::NoteArenaShaderWrite(VAddr address, u64 size) {
     NoteArenaWrite(address, size);
 }
 
-// lbppc: on by default, as LittleBigPlanet 3 PC 0.1.1's runner set it (LBP3_F113_MASKSKIP=1; LBPPC's run.py never
-// did). LBPPC_F113_MASKSKIP=0 off, =2 verify only.
 u32 TextureCache::MaskSkipMode() {
     static const u32 mode = [] {
-        const char* env = std::getenv("LBPPC_F113_MASKSKIP");
-        const u32 v = !env || !env[0] ? 1u : env[0] == '1' || env[0] == '2' ? u32(env[0] - '0') : 0u;
-        std::printf("F113 MASKSKIP: %s (LBPPC_F113_MASKSKIP)\n",
+        const char* env = std::getenv("LBP3_F113_MASKSKIP");
+        const u32 v = env && (env[0] == '1' || env[0] == '2') ? u32(env[0] - '0') : 0u;
+        std::printf("F113 MASKSKIP: %s (LBP3_F113_MASKSKIP)\n",
                     v == 1 ? "on" : v == 2 ? "verify only" : "off");
         return v;
     }();
@@ -2838,7 +2836,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
                         if (v) pending.insert(v);
                         c = e;
                     }
-                    std::printf("Texture dump: armed (%s)\n", all ? "all" : std::format("{} addresses", pending.size()).c_str());
+                    std::printf("Texture dump: armed (%s)\n", all ? "all" : fmt::format("{} addresses", pending.size()).c_str());
                 }
             }
             Image& dumped = slot_images[image_id];
@@ -2854,7 +2852,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
             if (armed && !skipped &&
                 (all ? (!dumped.info.props.is_block && done.insert(a).second) : pending.erase(a) > 0)) {
                 const char* dir = std::getenv("BB_DUMP_DIR");
-                runtime.DumpImage(&dumped, std::format("{}/tex_{:x}_{}x{}_{}.raw", dir && *dir ? dir : "out/dump", a,
+                runtime.DumpImage(&dumped, fmt::format("{}/tex_{:x}_{}x{}_{}.raw", dir && *dir ? dir : "out/dump", a,
                                                        dumped.info.size.width, dumped.info.size.height,
                                                        dumped.info.num_bits));
                 std::printf("Texture dump: %#llx %ux%u, %u bits, format %d\n", (unsigned long long)a,
@@ -4312,3 +4310,4 @@ void TextureCache::DeleteImage(ImageId image_id, bool now) {
 }
 
 } // namespace VideoCore
+

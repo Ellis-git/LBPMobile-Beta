@@ -10,6 +10,14 @@ if (NOT CMAKE_BUILD_TYPE)
 endif()
 # Frame pointers keep the loader's thread dumps (watchdog, SIGUSR2 sampling) walkable.
 add_compile_options(-fno-omit-frame-pointer)
+if (IOS)
+    # Darwin's timeval.tv_usec is int while the wait-time expressions in
+    # bbnet/vendor/shadps4/shadnet/client.cpp are long, so the braced timeval
+    # initializer is a C++11 narrowing error under Apple headers (Linux and
+    # Windows widen suseconds_t to long, Android never hit it). The values are
+    # in range (ms % 1000 * 1000 <= 999000); keep the sources byte-identical.
+    add_compile_options(-Wno-c++11-narrowing)
+endif()
 # __FILE__ (log lines, asserts) relative to the repository (gpu/shadps4/...), so no path of the build PC ends up in
 # the release (packaging/scan_local_paths.py checks it). Debug information keeps full paths; the release strips it.
 # From LittleBigPlanet 3 PC.
@@ -73,7 +81,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-if (NOT WIN32)
+if (NOT WIN32 AND NOT ANDROID AND NOT IOS)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 endif()
 find_package(miniz QUIET)
@@ -128,8 +136,6 @@ add_host_shader(upscale_merge.comp upscale_merge_comp)
 # lbppc (M-R13): LBP3's RGBA8 scene colour (native AA) and the F108 super-resolution compose.
 add_host_shader(upscale_merge.comp upscale_merge_ldr_comp LDR_SCENE=1)
 add_host_shader(sr_compose.comp sr_compose_comp)
-# lbppc (0.2.1, LBPPC_SR_UI_AFTER): the tail's unjittered depth and its write-backs into the game's scene targets.
-add_host_shader(sr_tail.comp sr_tail_comp)
 add_host_shader(upscale_reactive.comp upscale_reactive_comp)
 add_host_shader(fsr4vk_prepare.comp fsr4vk_prepare_comp)
 add_host_shader(test_fsr411_consume.comp test_fsr411_consume_comp)
@@ -168,9 +174,6 @@ add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shadps4/shader_recompiler/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
-# lbppc: the fluid steps on the CPU match the GPU bit for bit only without fused multiply-adds.
-set_source_files_properties(shadps4/video_core/renderer_vulkan/lbppc_fluid_cpu.cpp
-                            PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # lbp3 (merge M-R7): their video recording (vk_record.cpp, shim/lbp3_record*.cpp) is in; off unless lbppc.ini
 # recording=1 (the menu's Recording page).
 
@@ -216,8 +219,9 @@ file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # Windows: a DLL cannot leave the runtime_* symbols for LBPPC-Game.exe to resolve, so the
-# library is static there and linked into the executable.
-if (WIN32)
+# library is static there and linked into the executable. iOS: static too, linked into the
+# app executable (one Mach-O, like Android's single libmain.so).
+if (WIN32 OR ANDROID OR IOS)
     set(BBGPU_KIND STATIC)
 else()
     set(BBGPU_KIND SHARED)
@@ -240,9 +244,19 @@ endif()
 set(BBNET_VENDOR "${CMAKE_CURRENT_SOURCE_DIR}/bbnet/vendor/shadps4")
 set(SHADNET_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/shadnet_proto_gen")
 file(MAKE_DIRECTORY "${SHADNET_PROTO_OUT}")
+# iOS cross build: the host protoc lives where android/build-deps.sh left it (same PC).
+if (ANDROID OR IOS)
+    if (NOT BB_HOST_PROTOC OR NOT EXISTS "${BB_HOST_PROTOC}")
+        message(FATAL_ERROR "BB_HOST_PROTOC must name the host protoc executable")
+    endif()
+    set(BB_PROTOC_COMMAND "${BB_HOST_PROTOC}")
+else()
+    set(BB_PROTOC_COMMAND protobuf::protoc)
+endif()
+
 add_custom_command(
     OUTPUT "${SHADNET_PROTO_OUT}/shadnet.pb.cc" "${SHADNET_PROTO_OUT}/shadnet.pb.h"
-    COMMAND protobuf::protoc "--proto_path=${BBNET_VENDOR}/shadnet"
+    COMMAND ${BB_PROTOC_COMMAND} "--proto_path=${BBNET_VENDOR}/shadnet"
             "--cpp_out=${SHADNET_PROTO_OUT}" "${BBNET_VENDOR}/shadnet/shadnet.proto"
     DEPENDS "${BBNET_VENDOR}/shadnet/shadnet.proto")
 file(GLOB_RECURSE BBNET_SOURCES CONFIGURE_DEPENDS
@@ -267,6 +281,10 @@ target_compile_definitions(bbnet PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_Z
 # expired cross-signed "ISRG Root X2" from the user's intermediate store: "SSL server
 # verification failed" (error 10) on some PCs.
 target_compile_definitions(bbnet PRIVATE CPPHTTPLIB_DISABLE_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE)
+# iOS: cpp-httplib's __APPLE__ default would pull in SecTrustCopyAnchorCertificates,
+# which the iPhoneOS SDK compiles out (TARGET_OS_MAC && !TARGET_OS_IPHONE). OpenSSL
+# verifies the chain anyway; system root anchors are simply not enumerable there.
+target_compile_definitions(bbnet PRIVATE CPPHTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES)
 target_link_libraries(bbnet PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 if (WIN32)
     target_sources(bbnet PRIVATE third_party/wepoll/wepoll.c)
@@ -313,7 +331,8 @@ target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_pa
 target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against LBPPC-Game.
-if (NOT WIN32)
+# ld64 has no --allow-shlib-undefined (iOS links the static library directly).
+if (NOT WIN32 AND NOT IOS)
     target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
@@ -332,7 +351,7 @@ if (WIN32)
     target_include_directories(bbgpu PRIVATE fsr411_dx12 fsr411_dx12/sdk/api/include fsr411_dx12/sdk/upscalers/include)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm d3d12 d3d11 dxgi dxguid gdi32 user32)
-else()
+elseif (NOT ANDROID AND NOT IOS)
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()
 
@@ -381,13 +400,6 @@ if (WIN32)
     target_compile_options(driver-fault-guard-test PRIVATE -UNDEBUG
         $<$<COMPILE_LANGUAGE:CXX>:-include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h>)
     target_link_libraries(driver-fault-guard-test PRIVATE bcrypt -pthread)
-    # lbppc (#114): pipeline builds on Intel's driver with a made-up driver that faults (no GPU).
-    add_executable(intel-pipelines-test EXCLUDE_FROM_ALL ../tests/test_intel_pipelines.cpp
-        shim/bbport_intel_pipelines.cpp shim/bbport_write_log.cpp ../src/compat_win.c)
-    target_include_directories(intel-pipelines-test PRIVATE ../src shim)
-    target_compile_options(intel-pipelines-test PRIVATE -UNDEBUG
-        $<$<COMPILE_LANGUAGE:CXX>:-include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h>)
-    target_link_libraries(intel-pipelines-test PRIVATE Vulkan::Headers bcrypt -pthread)
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
     target_link_options(LBPPC-Game PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
@@ -397,7 +409,101 @@ if (WIN32)
         fsr411_dx12/sdk/api/include fsr411_dx12/sdk/upscalers/include)
     target_compile_definitions(bb-gpu-capabilities PRIVATE NOMINMAX)
     target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan d3d12 dxgi)
+elseif (ANDROID)
+    # lbppc (Android): SDLActivity dlopens libmain.so and calls its SDL_main, so the runtime,
+    # the GPU library and every dependency are linked into one shared object (bbgpu is STATIC
+    # above). CMake resolves bbgpu's transitive static dependencies here, which a hand-written
+    # clang command line would have to repeat.
+    file(GLOB BB_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
+    file(GLOB BB_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
+    add_library(atrac9 STATIC ${BB_ATRAC9})
+    target_compile_options(atrac9 PRIVATE -w)
+    set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
+    if (ANDROID_ABI STREQUAL "arm64-v8a")
+        enable_language(ASM)
+        set(BBCPU_ROOT "${BB_REPO_ROOT}/androidarm64/bbcpu")
+        target_include_directories(bbnet PRIVATE "${BBCPU_ROOT}/src" "${BB_REPO_ROOT}/src")
+        file(GLOB BBCPU_SOURCES CONFIGURE_DEPENDS
+            "${BBCPU_ROOT}/src/cpu/*.c" "${BBCPU_ROOT}/src/cpu/hostcall.S")
+        add_library(bbcpu STATIC ${BBCPU_SOURCES})
+        set_target_properties(bbcpu PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+        target_include_directories(bbcpu PUBLIC "${BBCPU_ROOT}/src")
+        target_link_libraries(bbcpu PUBLIC Zydis::Zydis)
+        target_include_directories(bbgpu PRIVATE "${BBCPU_ROOT}/src" "${BB_REPO_ROOT}/src")
+    endif()
+    add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ../src/vulkan_smoke.c
+        ../src/runtime_signin_https.cpp)
+    target_compile_definitions(main PRIVATE main=SDL_main)
+    set_target_properties(main PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF OUTPUT_NAME main)
+    target_include_directories(main PRIVATE .. ../src third_party/httplib)
+    # the lbppc.com sign-in's HTTPS: same httplib setup as bbnet (see above)
+    target_compile_definitions(main PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_ZLIB_SUPPORT
+        CPPHTTPLIB_DISABLE_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+        CPPHTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES)
+    target_link_libraries(main PRIVATE bbgpu atrac9)
+    if (TARGET bbcpu)
+        target_link_libraries(main PRIVATE bbcpu)
+    endif()
+    # Clang's set-but-unused global warning on the runtime's diagnostic counters.
+    target_compile_options(main PRIVATE -Wno-unused-but-set-global)
+elseif (IOS)
+    # lbppc (iOS): like Android, everything is linked into one object - here the app
+    # executable itself. src/probe.c's main becomes SDL_main; src/ios_main.c provides
+    # the real main() that calls SDL_RunApp(argc, argv, SDL_main, NULL).
+    file(GLOB BB_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
+    file(GLOB BB_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
+    add_library(atrac9 STATIC ${BB_ATRAC9})
+    target_compile_options(atrac9 PRIVATE -w)
+    set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
+    enable_language(ASM)
+    set(BBCPU_ROOT "${BB_REPO_ROOT}/androidarm64/bbcpu")
+    target_include_directories(bbnet PRIVATE "${BBCPU_ROOT}/src" "${BB_REPO_ROOT}/src")
+    file(GLOB BBCPU_SOURCES CONFIGURE_DEPENDS
+        "${BBCPU_ROOT}/src/cpu/*.c" "${BBCPU_ROOT}/src/cpu/hostcall.S")
+    add_library(bbcpu STATIC ${BBCPU_SOURCES})
+    set_target_properties(bbcpu PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+    target_include_directories(bbcpu PUBLIC "${BBCPU_ROOT}/src")
+    target_link_libraries(bbcpu PUBLIC Zydis::Zydis)
+    target_include_directories(bbgpu PRIVATE "${BBCPU_ROOT}/src" "${BB_REPO_ROOT}/src")
+    add_executable(LBPPC ../src/probe.c ${BB_RUNTIME} ../src/vulkan_smoke.c
+        ../src/runtime_signin_https.cpp)
+    set_source_files_properties(../src/probe.c PROPERTIES COMPILE_DEFINITIONS "main=SDL_main")
+    # the lbppc.com sign-in's HTTPS: same httplib setup as bbnet (see above)
+    target_compile_definitions(LBPPC PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_ZLIB_SUPPORT
+        CPPHTTPLIB_DISABLE_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+        CPPHTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES)
+    # ios_main.c provides the real un-renamed main() that calls SDL_RunApp.
+    add_library(ios_entry OBJECT ../src/ios_main.c)
+    target_include_directories(ios_entry PRIVATE "${BB_IOS_PREFIX}/include")
+    target_sources(LBPPC PRIVATE $<TARGET_OBJECTS:ios_entry>)
+    # Same guest-call header access the Android arm64 build gives bbnet: net.cpp
+    # includes src/runtime_guestcall.hpp, and the runtime's guest-call bridge is
+    # what ties the online layer to the translated guest code.
+    target_include_directories(bbnet PRIVATE "${BB_REPO_ROOT}/src")
+    # MACOSX_BUNDLE_INFO_PLIST: without it CMake generates an Info.plist whose
+    # CFBundleIdentifier is empty (install rejects the app). The template also
+    # carries MinimumOSVersion + UIDeviceFamily.
+    set_target_properties(LBPPC PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios-Info.plist.in")
+    target_include_directories(LBPPC PRIVATE .. ../src third_party/httplib)
+    # Link real MoltenVK (Vulkan-over-Metal) plus its required Apple frameworks.
+    # Availability builtins: Apple's compiler-rt is absent from this toolchain,
+    # ios/apple_avail.c provides them (see the file).
+    target_link_libraries(LBPPC PRIVATE bbgpu atrac9 bbcpu
+        "${BB_IOS_PREFIX}/lib/libMoltenVK.a"
+        "${BB_IOS_PREFIX}/lib/libapple_avail.a"
+        "-framework Metal"
+        "-framework Foundation"
+        "-framework QuartzCore"
+        "-framework CoreGraphics"
+        "-framework IOSurface"
+        "-framework UIKit"
+        "-lc++"
+        "-Wl,-undefined,dynamic_lookup")
+    # Clang's set-but-unused global warning on the runtime's diagnostic counters.
+    target_compile_options(LBPPC PRIVATE -Wno-unused-but-set-global)
 endif()
+
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
 add_executable(fsr411-requirements-test EXCLUDE_FROM_ALL ../tests/test_fsr411_requirements.cpp)
@@ -417,15 +523,6 @@ target_compile_options(np-requests-test PRIVATE -UNDEBUG -Wall -Wextra)
 add_executable(np-guest-test EXCLUDE_FROM_ALL ../tests/test_np_guest.cpp)
 target_include_directories(np-guest-test PRIVATE bbnet/include bbnet/vendor/shadps4 shadps4)
 target_compile_options(np-guest-test PRIVATE -UNDEBUG -Wall -Wextra)
-# lbppc: online: the network wake handle (a late loopback byte froze the game's epoll wait, 2026-12-07).
-add_executable(wake-handle-test EXCLUDE_FROM_ALL ../tests/test_wake_handle.cpp bbnet/vendor/shadps4/core/net/host_net.cpp)
-target_include_directories(wake-handle-test PRIVATE bbnet/vendor/shadps4 shadps4)
-target_compile_options(wake-handle-test PRIVATE -UNDEBUG -Wall -Wextra)
-if(WIN32)
-    target_sources(wake-handle-test PRIVATE third_party/wepoll/wepoll.c)
-    target_include_directories(wake-handle-test PRIVATE third_party/wepoll)
-    target_link_libraries(wake-handle-test PRIVATE ws2_32)
-endif()
 add_executable(farc-index-test EXCLUDE_FROM_ALL ../tests/test_farc_index.cpp)
 target_include_directories(farc-index-test PRIVATE bbnet/vendor/shadps4)
 target_compile_options(farc-index-test PRIVATE -UNDEBUG -Wall -Wextra)
@@ -583,23 +680,13 @@ target_compile_options(menu-rows-test PRIVATE -UNDEBUG -Wall -Wextra)
 # numbers checked: ninja -C out/gpu menu-preview, then menu-preview <folder> (no folder: the checks only).
 # M-R17: it runs the overlay's own sheet layout (bbport_menu_sheet.cpp) at 17 window sizes and fails on anything
 # outside its panel, and walks every page with the controller (each row reached and changed).
-add_executable(menu-preview EXCLUDE_FROM_ALL tools/menu_preview.cpp tools/cpu_raster.cpp shim/bbport_menu_skin.cpp shim/bbport_menu_sheet.cpp
+add_executable(menu-preview EXCLUDE_FROM_ALL tools/menu_preview.cpp shim/bbport_menu_skin.cpp shim/bbport_menu_sheet.cpp
     shim/bbport_menu_rows.cpp shim/lbp3_ui_style.cpp third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp)
 target_include_directories(menu-preview PRIVATE shim third_party/imgui)
 target_compile_definitions(menu-preview PRIVATE LBP3_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts")
 target_compile_options(menu-preview PRIVATE -UNDEBUG)
 target_link_libraries(menu-preview PRIVATE miniz::miniz)
-# The on-screen keyboard (osk_model, osk_words, osk_overlay; lbp3-recompiled's osktest) without the game, a window or
-# a GPU: ninja -C out/gpu osk-test, then osk-test (the checks) or osk-test --shot <folder> (PNGs of every page).
-add_executable(osk-test EXCLUDE_FROM_ALL ../tests/test_osk.cpp shim/osk_model.cpp shim/osk_words.cpp
-    shim/osk_overlay.cpp shim/lbp3_ui_style.cpp tools/cpu_raster.cpp third_party/imgui/imgui.cpp
-    third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp)
-target_include_directories(osk-test PRIVATE shim tools third_party/imgui)
-target_compile_definitions(osk-test PRIVATE LBP3_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts"
-    OSK_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../data/osk")
-target_compile_options(osk-test PRIVATE -UNDEBUG)
-target_link_libraries(osk-test PRIVATE miniz::miniz PkgConfig::SDL3)
 
 # lbp3 (merge M-R8): their tests/test_perf_overlay.cpp and test_graphics_settings.cpp adapted to the merged settings,
 # and the in-game bug report's zip: ninja perf-overlay-test graphics-settings-test bug-report-test.
@@ -689,19 +776,6 @@ endforeach()
 add_executable(wait-diagnostics-test EXCLUDE_FROM_ALL ../tests/test_wait_diagnostics.cpp)
 target_include_directories(wait-diagnostics-test PRIVATE shadps4)
 target_compile_options(wait-diagnostics-test PRIVATE -UNDEBUG)
-# lbppc (0.2.1): the shader list read as hostile bytes (video_core/shader_list.cpp): truncated,
-# oversized and randomly mutated lists, every check's refusal, and the cache layout that
-# scripts/shader_list_format.py assumes (its LAYOUT table): ninja -C out/gpu shader-list-test, then
-# run it. No GPU, no game files.
-add_executable(shader-list-test EXCLUDE_FROM_ALL ../tests/test_shader_list.cpp
-    shadps4/video_core/shader_list.cpp)
-target_include_directories(shader-list-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include
-    third_party/half/include third_party/xbyak)
-target_link_libraries(shader-list-test PRIVATE Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum)
-target_compile_options(shader-list-test PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
-if (WIN32)
-    target_compile_definitions(shader-list-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_USE_PLATFORM_WIN32_KHR)
-endif()
 add_executable(page-state-test EXCLUDE_FROM_ALL ../tests/test_page_state.cpp)
 target_include_directories(page-state-test PRIVATE ../tests/stubs shim shadps4)
 target_link_libraries(page-state-test PRIVATE Boost::headers)

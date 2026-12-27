@@ -9,6 +9,7 @@
 
 
 #include "common/error.h"
+#include "common/arch.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "ntapi.h"
@@ -251,7 +252,7 @@ void PreciseSleepUntil(std::chrono::steady_clock::time_point deadline) {
 #endif
     }
     while (steady_clock::now() < deadline) {
-        __builtin_ia32_pause();
+        Common::SpinPause();
     }
 }
 

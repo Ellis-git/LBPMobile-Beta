@@ -44,10 +44,10 @@ static Rwlock *find_locked(Rwlock *handle) {
     return NULL;
 }
 static int create_locked(Rwlock **out) {
-    Rwlock *r=calloc(1,sizeof(*r));
+    Rwlock *r=runtime_low_calloc(1,sizeof(*r));
     if (!r) return ENOMEM;
     int e=pthread_rwlock_init(&r->native,NULL);
-    if (e) { free(r); return e; }
+    if (e) { runtime_low_free(r); return e; }
     r->next=registry; registry=r; *out=r; ++created; return 0;
 }
 static ABI int32_t rw_init(Rwlock **out, void *const *attr, const char *name) {
@@ -63,7 +63,7 @@ static void prune_locked(Rwlock *r, Holder *h) {
     if (h->readers || h->writer || h->pending) return;
     Holder **link=&r->holders;
     while (*link!=h) link=&(*link)->next;
-    *link=h->next; free(h);
+    *link=h->next; runtime_low_free(h);
 }
 enum Operation { READ, WRITE, TRY_READ, TRY_WRITE, TIMED_READ, TIMED_WRITE };
 static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time) {
@@ -83,7 +83,7 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     }
     if (h && h->readers==UINT_MAX) { pthread_mutex_unlock(&registry_lock); return error(EAGAIN); }
     if (!h) {
-        h=calloc(1,sizeof(*h));
+        h=runtime_low_calloc(1,sizeof(*h));
         if (!h) { pthread_mutex_unlock(&registry_lock); return error(ENOMEM); }
         h->thread=pthread_self(); h->next=r->holders; r->holders=h;
     }
@@ -95,8 +95,27 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     if (timed && e==EBUSY) {
         if (!time || time->nanoseconds<0 || time->nanoseconds>=1000000000) e=EINVAL;
         else {
+#ifdef __APPLE__
+            /* Darwin has no timed rd/wr rwlock calls: poll try-lock for the relative timeout. */
+            int64_t left_ns = (int64_t)time->seconds * 1000000000ll + time->nanoseconds;
+            struct timespec start;
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            for (;;) {
+                e = writer ? pthread_rwlock_trywrlock(&r->native) : pthread_rwlock_tryrdlock(&r->native);
+                if (e != EBUSY) break;
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000ll + (now.tv_nsec - start.tv_nsec);
+                if (elapsed >= left_ns) { e = ETIMEDOUT; break; }
+                int64_t wait_ns = left_ns - elapsed;
+                if (wait_ns > 2000000ll) wait_ns = 2000000ll;
+                struct timespec ts = {wait_ns / 1000000000ll, (long)(wait_ns % 1000000000ll)};
+                nanosleep(&ts, NULL);
+            }
+#else
             struct timespec deadline={.tv_sec=(time_t)time->seconds,.tv_nsec=(long)time->nanoseconds};
             e=writer ? pthread_rwlock_timedwrlock(&r->native,&deadline) : pthread_rwlock_timedrdlock(&r->native,&deadline);
+#endif
         }
     }
     pthread_mutex_lock(&registry_lock);
@@ -138,7 +157,7 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     if (!e) {
         Rwlock **link=&registry;
         while (*link!=r) link=&(*link)->next;
-        *link=r->next; free(r); *handle=(Rwlock *)(uintptr_t)1;
+        *link=r->next; runtime_low_free(r); *handle=(Rwlock *)(uintptr_t)1;
     }
     pthread_mutex_unlock(&registry_lock); return error(e);
 }

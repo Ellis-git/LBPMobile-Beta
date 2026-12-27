@@ -98,8 +98,8 @@ struct Mp3Decoder { AVCodecContext *codec; AVPacket *packet; AVFrame *frame; };
 
 Mp3Decoder *runtime_mp3_open(void) {
     const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_MP3);
-    Mp3Decoder *d=calloc(1,sizeof(*d));
-    if (!codec || !d) { free(d); return NULL; }
+    Mp3Decoder *d=runtime_low_calloc(1,sizeof(*d));
+    if (!codec || !d) { runtime_low_free(d); return NULL; }
     d->codec=avcodec_alloc_context3(codec);
     d->packet=av_packet_alloc();
     d->frame=av_frame_alloc();
@@ -111,7 +111,7 @@ void runtime_mp3_close(Mp3Decoder *d) {
     av_frame_free(&d->frame);
     av_packet_free(&d->packet);
     avcodec_free_context(&d->codec);
-    free(d);
+    runtime_low_free(d);
 }
 void runtime_mp3_reset(Mp3Decoder *d) { if (d) avcodec_flush_buffers(d->codec); }
 

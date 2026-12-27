@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_overlay.h"
 #include "bbport_invite.h"
+#include "lbpmobile_touch_pad.h"
 
 #include <algorithm>
 #include <array>
@@ -57,9 +58,6 @@
 #include "bbport_menu_rows.h" // lbppc (M-R13): every row's words and state; the seven pages
 #include "bbport_menu_skin.h" // lbppc (M-R13): the sheet looks (LBPPC's felt, their blueprint)
 #include "bbport_menu_sheet.h" // lbppc (M-R17): the sheet's layout (top tab bar), shared with menu-preview
-#include "osk_overlay.h"       // lbppc (rexyness/LBPPC#11): the on-screen keyboard, hosted here
-#include <fstream>
-#include <iterator>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -73,6 +71,14 @@ asm(".section .rdata,\"dr\"\n"
     ".global bb_font_ttf_end\n"
     "bb_font_ttf_end:\n"
     ".text\n");
+#elif defined(__APPLE__)
+asm(".section __TEXT,__const\n"
+    ".balign 16\n"
+    ".globl _bb_font_ttf\n"
+    "_bb_font_ttf:\n"
+    ".incbin \"" BB_FONT_PATH "\"\n"
+    ".globl _bb_font_ttf_end\n"
+    "_bb_font_ttf_end:\n");
 #else
 asm(".section .rodata\n"
     ".balign 16\n"
@@ -95,7 +101,7 @@ namespace BbOverlay {
 namespace {
 
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
-std::atomic<bool> initialized{false}; // read by any thread (Ready)
+bool initialized = false;
 std::atomic<bool> menu_open{false};
 bool l3_down = false, r3_down = false, back_down = false, start_down = false;
 
@@ -132,12 +138,9 @@ std::string MenuOpeners() {
     return text.empty() ? "the launcher only" : text;
 }
 bool dirty = false; // settings changed while open: saved on close
-// The on-screen keyboard (osk_overlay.h): up as of the last frame drawn (the window thread asks it with no lock), the
-// click that closed it (its release is not the Create mouse's), and Enter / Esc held (imgui_mutex: it ignores them
-// until they are let go).
-std::atomic<bool> keyboard_live{false};
-std::atomic<bool> keyboard_click_out{false};
-bool enter_down = false, esc_down = false;
+// The game's text dialog (SetTextEntry), guarded by imgui_mutex.
+bool text_entry_active = false;
+std::string text_entry_prompt, text_entry_text;
 // Video memory warning (BbOverlay::Warn): text from the GPU thread, read by the present thread.
 std::mutex warn_mutex;
 std::string warn_headline;
@@ -951,14 +954,6 @@ void DisplayRows() {
         ImGui::EndDisabled();
         Describe(MenuRows::ExclusiveMode);
     }
-    // lbppc: V-Sync (lbppc.ini vsync): the presenter recreates the swapchain with the new present mode on its next frame.
-    // Greyed (and shown as it is) while VRR or BB_PRESENT_MODE decides.
-    if (menu_values.vsync_fixed) {
-        std::atomic<bool> shown{BbSettings::VsyncOn()};
-        RowCheckbox(MenuRows::VSync, shown);
-    } else {
-        RowCheckbox(MenuRows::VSync, s.vsync);
-    }
     ImGui::TextDisabled("Now: %s, shown at %u x %u", modes[std::clamp(s.display_applied.load(), 0, 2)], output_width,
                         output_height);
 }
@@ -1100,8 +1095,6 @@ void ControlsRows() {
     }
     Describe(MenuRows::MouseCreateSpeed);
     ImGui::EndDisabled();
-    PageSection("On-screen keyboard"); // rexyness/LBPPC#11
-    RowCheckbox(MenuRows::WordSuggestions, s.word_suggestions);
 }
 
 // ---- lbp3 (merge M-R7): LittleBigPlanet 3 PC's remaining menu tabs, as pages of ours ----
@@ -2140,28 +2133,6 @@ void BugHuntingRows() {
 }
 
 void LookRows(); // below (the menu look's choice)
-void CreateLimitRow() {
-    auto& s = BbSettings::Get();
-    const char* labels[2] = {"Normal", "150%"};
-    const bool greyed = MenuRows::StatusOf(MenuRows::CreateLimit, menu_values).state == MenuRows::State::Greyed;
-    int index = s.create_limit == BbSettings::CreateLimitMore ? 1 : 0;
-    bool changed = false;
-    ImGui::BeginDisabled(greyed);
-    if (stitched_active) {
-        changed = MenuSheet::StepperRow(MenuRows::Get(MenuRows::CreateLimit).label, &index, labels, 2);
-        last_widget_hot = MenuSheet::RowHot();
-    } else {
-        changed = ImGui::Combo(MenuRows::Get(MenuRows::CreateLimit).label, &index, labels, 2);
-    }
-    ImGui::EndDisabled();
-    if (changed && !greyed) {
-        s.create_limit = index ? BbSettings::CreateLimitMore : BbSettings::CreateLimitNormal;
-        dirty = true;
-        std::printf("Menu: Create mode limit %s\n", labels[index]);
-        std::fflush(stdout);
-    }
-    Describe(MenuRows::CreateLimit);
-}
 void GameExtrasRows() {
     auto& s = BbSettings::Get();
     PageSection("Saves and status");
@@ -2169,8 +2140,6 @@ void GameExtrasRows() {
     RowCheckbox(MenuRows::DiscordInGame, s.discord_in_game);
     PageSection("Sound");
     RowCheckbox(MenuRows::MuteBackground, s.mute_unfocused);
-    PageSection("Create mode");
-    CreateLimitRow();
     PageSection("Menu look");
     LookRows();
 }
@@ -2311,10 +2280,7 @@ MenuRows::Values MenuValues() {
     v.teleport_online = teleport_online && teleport_online[0] == '1';
     v.trophies_forced_off = trophies && trophies[0] == '0';
     v.motion_sensors_off = sensors && sensors[0] == '0';
-    v.vsync_fixed = BbSettings::VsyncFixed();
     v.local_players_fixed = env_on("LBPPC_LOCAL_PLAYERS");
-    v.create_limit_fixed = env_on("LBPPC_LEVEL_LIMITS");
-    v.create_limit_restart = BbSettings::CreateLimitNeedsRestart();
     v.recording_active = Lbp3Record::GetStatus().active;
     v.other_restart = BbSettings::FsrSettingsNeedRestart() || s.object_motion != s.startup_object_motion ||
                       BbSettings::ResolutionNeedsRestart();
@@ -2942,6 +2908,30 @@ void Menu() {
     }
 }
 
+// The game's text dialog: what is typed, and how to finish (keyboard or controller).
+void TextEntryBox() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+                                   viewport->WorkPos.y + viewport->WorkSize.y * 0.42f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(viewport->WorkSize.x * 0.32f, 0.0f),
+                                        ImVec2(viewport->WorkSize.x * 0.8f, FLT_MAX));
+    ImGui::SetNextWindowBgAlpha(0.92f);
+    ImGui::Begin("##text_entry", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%s", text_entry_prompt.c_str());
+    ImGui::Separator();
+    ImGui::SetWindowFontScale(1.4f);
+    ImGui::Text("%s_", text_entry_text.c_str());
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::Separator();
+    ImGui::TextDisabled("Keyboard: type, Backspace to erase, Enter = OK, Esc = cancel");
+    ImGui::TextDisabled("Controller: Cross (A) = OK, Circle (B) = cancel");
+    ImGui::End();
+}
+
 // An invitation from another player (bbport_invite.h): window.cpp takes the answer.
 void InvitationBox() {
     const std::string from = BbInvite::ShownFrom();
@@ -3461,53 +3451,6 @@ void WarningBanner() {
     ImGui::PopStyleColor(2);
 }
 
-// rexyness/LBPPC#11: a whole text file, or empty (the keyboard's word list and learned words; a BOM from a hand edit
-// is dropped).
-std::string ReadTextFile(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
-        text.erase(0, 3);
-    }
-    return text;
-}
-
-std::filesystem::path LearnedWordsPath() {
-    const char* user = Lbp3Runtime::UserDir();
-    return user ? std::filesystem::u8path(user) / "learned_words.txt" : std::filesystem::path{};
-}
-
-// What the on-screen keyboard handed over as it closed, written once imgui_mutex is let go: its place (lbppc.ini) and
-// the learned words (<user>/learned_words.txt, through a temporary file and a rename: a crash never leaves half a file).
-void KeepKeyboardWrites(const ui::osk::layer::Writes& writes) {
-    if (writes.place) {
-        auto& s = BbSettings::Get();
-        s.osk_place_x = writes.x;
-        s.osk_place_y = writes.y;
-        BbSettings::Save();
-    }
-    const std::filesystem::path path = LearnedWordsPath();
-    if (!writes.learned || path.empty()) {
-        return;
-    }
-    std::filesystem::path temporary = path;
-    temporary += ".tmp";
-    std::error_code error;
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out << writes.learnedText;
-        if (!out.flush()) {
-            std::printf("[osk] could not write %s\n", temporary.string().c_str());
-            return;
-        }
-    }
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        std::printf("[osk] could not keep the learned words: %s\n", error.message().c_str());
-        std::filesystem::remove(temporary, error);
-    }
-}
-
 } // namespace
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -3561,8 +3504,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
 #endif
     // lbp3 (merge M-R8): LittleBigPlanet 3 PC's fonts for their look (menu_style); DejaVu Sans above stays the default.
     // ImGui 1.92 renders glyphs on demand: nothing is rasterized until their look is chosen.
-    // rexyness/LBPPC#11: DejaVu Sans behind the on-screen keyboard's Inter, for what is typed in other scripts.
-    Lbp3Ui::LoadFonts(io, bb_font_ttf, int(bb_font_ttf_end - bb_font_ttf));
+    Lbp3Ui::LoadFonts(io);
     const vk::Instance vk_instance = instance.GetInstance();
     ImGui_ImplVulkan_LoadFunctions(
         instance.ApiVersion(),
@@ -3617,7 +3559,7 @@ void UpdateTextInput(SDL_Window* window) {
     bool want = false;
     {
         std::scoped_lock lock{imgui_mutex};
-        want = initialized && (menu_open ? ImGui::GetIO().WantTextInput : KeyboardUp());
+        want = initialized && menu_open && ImGui::GetIO().WantTextInput;
     }
     if (want != SDL_TextInputActive(window)) {
         if (want) {
@@ -3634,19 +3576,30 @@ bool HandleEvent(const SDL_Event& event) {
         return false;
     }
     ImGuiIO& io = ImGui::GetIO();
-    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) { // the keyboard's held Enter / Esc
-        const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) {
-            enter_down = down;
-        } else if (event.key.key == SDLK_ESCAPE) {
-            esc_down = down;
+    const bool is_open = menu_open;
+#if defined(__ANDROID__) || defined(__APPLE__)
+    if (!is_open && (event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION ||
+                     event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED)) {
+        SDL_Window* window = SDL_GetWindowFromID(event.tfinger.windowID);
+        if (!window) {
+            window = SDL_GetKeyboardFocus();
+        }
+        int width = 0, height = 0;
+        if (window) {
+            SDL_GetWindowSize(window, &width, &height);
+        }
+        if (width > 0 && height > 0) {
+            const int phase = event.type == SDL_EVENT_FINGER_DOWN
+                                  ? LBPMOBILE_TOUCH_DOWN
+                                  : event.type == SDL_EVENT_FINGER_MOTION ? LBPMOBILE_TOUCH_MOTION
+                                                                          : LBPMOBILE_TOUCH_UP;
+            if (lbpmobile_touch_pad_handle_touch(phase, event.tfinger.fingerID, event.tfinger.x,
+                                                 event.tfinger.y, width, height)) {
+                return true;
+            }
         }
     }
-    const bool is_open = menu_open;
-    // rexyness/LBPPC#11: the on-screen keyboard on top (no menu over it) takes the keys, the text and the mouse; it
-    // reads its player's controller itself (runtime_pad.c), so the controller's events are only for opening the menu
-    // over it: Insert or Select+Start, not L3+R3, which are the keyboard's.
-    const bool keyboard_top = !is_open && ui::osk::layer::Sync();
+#endif
     if (is_open && RemapEvent(event)) { // lbp3 (merge M-R7): Button mapping waits for a key / button
         return true;
     }
@@ -3661,9 +3614,6 @@ bool HandleEvent(const SDL_Event& event) {
         if (down && !event.key.repeat && (menu_key || (is_open && event.key.key == SDLK_ESCAPE))) {
             SetOpen(menu_key ? !is_open : false, "keyboard");
             return true;
-        }
-        if (keyboard_top) {
-            return ui::osk::layer::Event(event);
         }
         if (!is_open) {
             return false;
@@ -3690,13 +3640,13 @@ bool HandleEvent(const SDL_Event& event) {
             start_down = down;
         }
         const MenuPad pad = MenuPadCombo();
-        if (down && ((pad == MenuPad::L3R3 && l3_down && r3_down && !keyboard_top) ||
+        if (down && ((pad == MenuPad::L3R3 && l3_down && r3_down) ||
                      (pad == MenuPad::BackStart && back_down && start_down))) {
             SetOpen(!is_open, "controller");
             return true;
         }
         if (!is_open) {
-            return keyboard_top;
+            return false;
         }
         if (const ImGuiKey key = KeyFromGamepad(button); key != ImGuiKey_None) {
             io.AddKeyEvent(key, down);
@@ -3706,9 +3656,6 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_TEXT_INPUT: {
         // Typed characters (Ctrl+click on a slider, a text field): key events alone erase but
         // do not type. SDL sends them while text input is on (UpdateTextInput).
-        if (keyboard_top) {
-            return ui::osk::layer::Event(event);
-        }
         if (!is_open) {
             return false;
         }
@@ -3716,7 +3663,7 @@ bool HandleEvent(const SDL_Event& event) {
         return true;
     }
     case SDL_EVENT_MOUSE_MOTION: {
-        if (!is_open && !keyboard_top) {
+        if (!is_open) {
             return false;
         }
         const float density = PixelDensity(event.motion.windowID);
@@ -3725,7 +3672,7 @@ bool HandleEvent(const SDL_Event& event) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (!is_open && !keyboard_top) {
+        if (!is_open) {
             return false;
         }
         const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
@@ -3738,9 +3685,6 @@ bool HandleEvent(const SDL_Event& event) {
         return true;
     }
     case SDL_EVENT_MOUSE_WHEEL:
-        if (keyboard_top) {
-            return true;
-        }
         if (!is_open) {
             return false;
         }
@@ -3759,11 +3703,15 @@ bool ReadoutsOn() {
            s.show_gpu_3d;
 }
 
+namespace {
+bool TouchControllerVisible();
+}
+
 bool Visible() {
-    return initialized && (menu_open || BbMenuRequest::Waiting() || KeyboardUp() || BbInvite::BoxShown() ||
+    return initialized && (menu_open || BbMenuRequest::Waiting() || text_entry_active || BbInvite::BoxShown() ||
                            WarningActive() ||
                            ReadoutsOn() || trophy_pending || Lbp3Record::Active() || choice_active ||
-                           BbBugReport::ToastActive());
+                           BbBugReport::ToastActive() || TouchControllerVisible());
 }
 
 // lbp3 (merge M-R8; their BeginChoice / PollChoice)
@@ -3799,6 +3747,178 @@ bool ChoiceActive() {
     return choice_active;
 }
 
+namespace {
+
+bool TouchControllerVisible() {
+#if defined(__ANDROID__) || defined(__APPLE__)
+    return initialized && !menu_open && lbpmobile_touch_pad_enabled();
+#else
+    return false;
+#endif
+}
+
+void DrawTouchController() {
+#if defined(__ANDROID__) || defined(__APPLE__)
+    if (!TouchControllerVisible()) {
+        return;
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    const float width = io.DisplaySize.x;
+    const float height = io.DisplaySize.y;
+    if (width <= 0.0f || height <= 0.0f) {
+        return;
+    }
+
+    struct LbpmobileTouchRect buttons[TBA_COUNT]{};
+    struct LbpmobileTouchStick sticks[3]{};
+    int opacity = 80;
+    int pressed[TBA_COUNT]{};
+    float axes[4]{};
+    lbpmobile_touch_pad_get_layout(buttons, sticks, nullptr, &opacity);
+    lbpmobile_touch_pad_get_state(pressed, axes);
+    opacity = std::clamp(opacity, 0, 100);
+
+    constexpr float design_width = 1280.0f;
+    constexpr float design_height = 576.0f;
+    const float aspect = width / height;
+    const float fit = aspect >= design_width / design_height * 0.8f
+                          ? std::min(width / design_width, height / design_height)
+                          : width / design_width;
+    float scale = std::min(fit * 1.18f, width / design_width);
+    const float offset_x = (width - design_width * scale) * 0.5f;
+    const float offset_y = (scale > fit + 0.001f || aspect < design_width / design_height * 0.8f)
+                               ? 0.0f
+                               : (height - design_height * scale) * 0.5f;
+    const auto point = [=](float x, float y) {
+        return ImVec2(offset_x + x * scale, offset_y + y * scale);
+    };
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    struct Art { int action; const char* file; };
+    static constexpr Art art[] = {
+        {TBA_CROSS, "jump.png"}, {TBA_SQUARE, "popit_menu.png"}, {TBA_TRIANGLE, "T_button.png"},
+        {TBA_L1, "switch2tinyt.png"}, {TBA_L2, "movearmL.png"}, {TBA_R2, "movearmR.png"},
+        {TBA_GRAB, "crab.png"}, {TBA_DUP, "D_U.png"}, {TBA_DDOWN, "D_D.png"},
+        {TBA_DLEFT, "D_L.png"}, {TBA_DRIGHT, "D_R.png"}, {TBA_SLAUNCHER, "SLauncher.png"},
+    };
+    static std::array<ImTextureData*, TBA_COUNT + 1> textures{};
+    static int load_attempts = 0;
+    static double next_load_try_s = 0.0;
+    bool need_load = !textures[TBA_COUNT];
+    for (int i = 0; i < TBA_COUNT && !need_load; i++) { if (!textures[i]) need_load = true; }
+    if (need_load && load_attempts < 30 && ImGui::GetTime() >= next_load_try_s) {
+        load_attempts++;
+        next_load_try_s = ImGui::GetTime() + 1.0;
+        const char* dir = lbpmobile_touch_pad_asset_dir();
+        auto load_one = [&](int slot, const char* file) {
+            if (textures[slot] || !dir || !*dir || !file || !*file) return;
+            const std::string path = std::string(dir) + "/" + file;
+            Lbp3Png::Image image;
+            if (!Lbp3Png::LoadRgba(path.c_str(), image) || image.width <= 0 || image.height <= 0) {
+                if (load_attempts == 1) SDL_Log("[LBPMobile] touch art decode failed: %s", path.c_str());
+                return;
+            }
+            ImTextureData* texture = IM_NEW(ImTextureData)();
+            texture->Create(ImTextureFormat_RGBA32, image.width, image.height);
+            texture->SetStatus(ImTextureStatus_OK);
+            std::memcpy(texture->GetPixels(), image.rgba.data(), image.rgba.size());
+            ImGui::RegisterUserTexture(texture);
+            textures[slot] = texture;
+            if (load_attempts == 1)
+                SDL_Log("[LBPMobile] touch art loaded: %s (%dx%d)", path.c_str(), image.width, image.height);
+        };
+        for (const Art& item : art) load_one(item.action, item.file);
+        load_one(TBA_COUNT, "walk.png");
+        int loaded = 0;
+        for (auto* t : textures) if (t) loaded++;
+        if (load_attempts == 1 || load_attempts % 5 == 0 || !need_load)
+            SDL_Log("[LBPMobile] touch controller assets dir='%s' loaded=%d/%zu attempt=%d",
+                    dir ? dir : "(null)", loaded, textures.size(), load_attempts);
+    }
+    auto fallback_name = [](int action) -> const char* {
+        switch (action) {
+        case TBA_CROSS: return "X";
+        case TBA_CIRCLE: return "O";
+        case TBA_SQUARE: return "[]";
+        case TBA_TRIANGLE: return "/\\";
+        case TBA_L1: return "L1";
+        case TBA_L3: return "L3";
+        case TBA_R3: return "R3";
+        case TBA_DUP: return "U";
+        case TBA_DDOWN: return "D";
+        case TBA_DLEFT: return "L";
+        case TBA_DRIGHT: return "R";
+        case TBA_GRAB: return "R1";
+        case TBA_SLAUNCHER: return "L3R3";
+        default: return "";
+        }
+    };
+    for (int i = 0; i < TBA_COUNT; i++) {
+        const auto& r = buttons[i];
+        if (r.w <= 0 || r.h <= 0 || i == TBA_L2 || i == TBA_R2 || i == TBA_OPTIONS) continue;
+        const ImVec2 min = point(r.x, r.y);
+        const ImVec2 max = point(r.x + r.w, r.y + r.h);
+        const ImU32 tint = pressed[i] ? IM_COL32(190, 235, 134, opacity * 255 / 100)
+                                      : IM_COL32(255, 255, 255, opacity * 255 / 100);
+        if (textures[i]) {
+            draw->AddImage(textures[i]->GetTexRef(), min, max, ImVec2(0, 0), ImVec2(1, 1), tint);
+        } else {
+            const ImU32 bg = pressed[i] ? IM_COL32(90, 150, 70, (opacity * 255 / 100))
+                                        : IM_COL32(35, 35, 40, (opacity * 220 / 100));
+            const ImU32 border = IM_COL32(250, 250, 250, (opacity * 255 / 100));
+            const float rad = std::min((float)r.w, (float)r.h) * scale * 0.5f;
+            const ImVec2 c((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+            draw->AddCircleFilled(c, rad, bg, 24);
+            draw->AddCircle(c, rad, border, 24, 2.0f);
+            const char* label = fallback_name(i);
+            const ImVec2 ts = ImGui::CalcTextSize(label);
+            draw->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f),
+                          IM_COL32(255, 255, 255, (opacity * 255 / 100)), label);
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        const int axis = i == 2 ? 2 : 0;
+        const ImVec2 center = point(sticks[i].x, sticks[i].y);
+        const float radius = sticks[i].radius * scale;
+        ImTextureData* texture = i == 0 ? textures[TBA_COUNT] : textures[i == 1 ? TBA_L2 : TBA_R2];
+        if (texture) {
+            const ImVec2 min(center.x - radius, center.y - radius);
+            const ImVec2 max(center.x + radius, center.y + radius);
+            ImVec2 uv_min(0, 0), uv_max(1, 1);
+            if (i == 1) { uv_min.y = 1; uv_max.y = 0; } // QML arm mirror + 180 deg rotation
+            if (i == 2) { uv_min = ImVec2(1, 1); uv_max = ImVec2(0, 0); }
+            draw->AddImage(texture->GetTexRef(), min, max, uv_min, uv_max,
+                           IM_COL32(255, 255, 255, opacity * 255 / 100));
+        } else {
+            const ImU32 bg = IM_COL32(35, 35, 40, (opacity * 200 / 100));
+            const ImU32 border = IM_COL32(250, 250, 250, (opacity * 255 / 100));
+            draw->AddCircleFilled(center, radius, bg, 32);
+            draw->AddCircle(center, radius, border, 32, 2.0f);
+        }
+        const float knob_radius = radius * 0.14f;
+        const ImVec2 knob = point(sticks[i].x + axes[axis] * (sticks[i].radius * 0.32f),
+                                  sticks[i].y + axes[axis + 1] * (sticks[i].radius * 0.32f));
+        draw->AddCircleFilled(knob, knob_radius * scale,
+                              IM_COL32(190, 235, 134, opacity * 255 / 100), 24);
+    }
+    const auto pause = buttons[TBA_OPTIONS];
+    const ImVec2 pause_min = point(pause.x, pause.y);
+    const ImVec2 pause_max = point(pause.x + pause.w, pause.y + pause.h);
+    draw->AddRectFilled(pause_min, pause_max, IM_COL32(250, 250, 250, opacity * 255 / 100), 4.0f * scale);
+    draw->AddRect(pause_min, pause_max, IM_COL32(21, 21, 21, opacity * 255 / 100), 4.0f * scale,
+                  0, std::max(1.0f, 2.0f * scale));
+    const char* pause_text = "Pause";
+    const ImVec2 text_size = ImGui::CalcTextSize(pause_text);
+    const ImVec2 pause_center((pause_min.x + pause_max.x) * 0.5f, (pause_min.y + pause_max.y) * 0.5f);
+    draw->AddText(ImGui::GetFont(), std::max(8.0f, pause.h * scale * 0.66f),
+                  ImVec2(pause_center.x - text_size.x * scale * 0.33f,
+                         pause_center.y - text_size.y * scale * 0.33f),
+                  IM_COL32(17, 17, 17, opacity * 255 / 100), pause_text);
+#endif
+}
+
+} // namespace
+
 void RequestBugReport(const char* trigger) {
     BbBugReport::Request(trigger);
 }
@@ -3829,35 +3949,7 @@ void ShowNotice(const std::string& title, const std::string& text) {
 }
 
 bool CapturesInput() {
-    return menu_open || KeyboardUp() || BbInvite::BoxShown() || choice_active;
-}
-
-bool Ready() {
-    return initialized.load(std::memory_order_relaxed);
-}
-
-bool KeyboardUp() {
-    return ui::osk::Visible() || keyboard_live;
-}
-
-bool KeyboardOnTop() {
-    return KeyboardUp() && !menu_open;
-}
-
-bool KeyboardHasMouse(const SDL_Event& event) {
-    switch (event.type) {
-    case SDL_EVENT_MOUSE_MOTION:
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
-    case SDL_EVENT_MOUSE_WHEEL:
-        return KeyboardUp();
-    case SDL_EVENT_MOUSE_BUTTON_UP: {
-        // Taken at every left release, so it can't swallow a later one.
-        const bool closing_click = event.button.button == SDL_BUTTON_LEFT && keyboard_click_out.exchange(false);
-        return KeyboardUp() || closing_click;
-    }
-    default:
-        return false;
-    }
+    return menu_open || text_entry_active || BbInvite::BoxShown() || choice_active;
 }
 
 void SetMenuOpen(int open) {
@@ -3874,6 +3966,13 @@ bool ShowTab(const std::string& name) {
     }
     wanted_page = page;
     return true;
+}
+
+void SetTextEntry(bool active, const std::string& prompt, const std::string& text) {
+    std::scoped_lock lock{imgui_mutex};
+    text_entry_active = active;
+    text_entry_prompt = prompt;
+    text_entry_text = text;
 }
 
 void Warn(const std::string& headline, const std::string& detail, float used_fraction) {
@@ -3964,12 +4063,15 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (!Visible()) {
         return;
     }
-    std::unique_lock lock{imgui_mutex};
+    std::scoped_lock lock{imgui_mutex};
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
     io.DeltaTime = ms > 0.0f && ms < 1000.0f ? ms / 1000.0f : 1.0f / 60.0f;
     // UI scale follows the display height (1080p = 1); M-R17: the same function menu-preview checks the layout with.
-    const float scale = MenuSheet::ScaleFor(float(extent.height));
+    const float user_menu_scale = menu_open
+        ? std::clamp(BbSettings::Get().menu_scale.load(), 60, 160) / 100.0f
+        : 1.0f;
+    const float scale = MenuSheet::ScaleFor(float(extent.height)) * user_menu_scale;
     if (std::abs(scale - base_scale) > 0.01f) {
         // M-R17: rebuilt from the look's unscaled style at the new scale (UpdateStyle), as menu-preview builds it, not
         // the scaled style scaled again (ImGui rounds each size every time, so resizes drifted).
@@ -3982,13 +4084,6 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (const int wanted = BbMenuRequest::Take(menu_open, &asked_by); wanted != BbMenuRequest::None) {
         SetOpen(wanted == 1, asked_by);
     }
-    // rexyness/LBPPC#11: the on-screen keyboard picks up the game's Show / Close and reads its player's pad, before
-    // ImGui's frame; with the menu over it, it waits.
-    const bool keyboard = ui::osk::layer::Sync();
-    keyboard_live = keyboard;
-    if (keyboard) {
-        ui::osk::layer::Poll(!menu_open);
-    }
     UpdateStyle();              // lbp3 (merge M-R8): the menu's look
     UpdateTrophyListTextures(); // lbp3 (merge M-R7)
     UpdateChoiceTextures();     // lbp3 (merge M-R8)
@@ -3998,9 +4093,6 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     ImFont* style_font = StyleFont();
     if (style_font) {
         ImGui::PushFont(style_font, Lbp3Ui::BodySize);
-    }
-    if (keyboard) {
-        ui::osk::layer::Frame(!menu_open, io.DisplaySize); // its own fonts, on the background list: under the menu
     }
     if (menu_open) {
         Menu();
@@ -4022,12 +4114,16 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (!menu_open) {
         focus_rule.Update(false, -1); // the next open puts the focus on the first row again
     }
-    if (!menu_open && !keyboard) {
-        InvitationBox(); // waits while the keyboard is up
+    if (text_entry_active) {
+        TextEntryBox();
+    }
+    if (!menu_open) {
+        InvitationBox();
     }
     if (WarningActive()) {
         WarningBanner();
     }
+    DrawTouchController();
     if (style_font) {
         ImGui::PopFont();
     }
@@ -4051,76 +4147,6 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }
     cmdbuf.endRendering();
-    const ui::osk::layer::Writes keyboard_writes = ui::osk::layer::TakeWrites();
-    lock.unlock(); // no file is written under imgui_mutex
-    KeepKeyboardWrites(keyboard_writes);
 }
 
 } // namespace BbOverlay
-
-// rexyness/LBPPC#11: what the on-screen keyboard asks of its host (osk_overlay.h). imgui_mutex held, except WordList
-// and LearnedWords, which its loader thread calls.
-namespace ui::osk::host {
-
-ImFont* Font() {
-    ImFont* font = Lbp3Ui::KeyboardText();
-    return font ? font : ImGui::GetIO().Fonts->Fonts[0]; // DejaVu Sans, the atlas default
-}
-
-ImFont* KeyFont() {
-    ImFont* font = Lbp3Ui::Semibold();
-    return font ? font : ImGui::GetIO().Fonts->Fonts[0];
-}
-
-bool ReadPad(int player, Pad& out) {
-    Lbp3KeyboardPad pad{0, 128, 128, 128, 128};
-    const bool ok = Lbp3Runtime::KeyboardPad(player, &pad);
-    out = {pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry};
-    return ok;
-}
-
-bool KeyHeld(bool enter) {
-    return enter ? BbOverlay::enter_down : BbOverlay::esc_down;
-}
-
-void ReleaseMouse() {
-    ImGuiIO& io = ImGui::GetIO();
-    if (io.MouseDown[ImGuiMouseButton_Left]) {
-        BbOverlay::keyboard_click_out = true; // its release goes to neither ImGui's menu nor the Create mouse
-    }
-    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-}
-
-// data/osk beside bin/ in a package, at the top of the source beside out/ in a build; inside the exe's own folder last.
-std::string WordList() {
-    const char* base = SDL_GetBasePath();
-    const std::filesystem::path exe = std::filesystem::u8path(base ? base : "");
-    for (const std::filesystem::path& dir : {exe / ".." / "data" / "osk", exe / "data" / "osk"}) {
-        std::string text = BbOverlay::ReadTextFile(dir / "words_en.txt");
-        if (!text.empty()) {
-            return text;
-        }
-    }
-    return {};
-}
-
-std::string LearnedWords() {
-    const std::filesystem::path path = BbOverlay::LearnedWordsPath();
-    return path.empty() ? std::string{} : BbOverlay::ReadTextFile(path);
-}
-
-bool SuggestionsOn() {
-    return BbSettings::Get().word_suggestions;
-}
-
-bool LoadPlace(float& x, float& y) {
-    const auto& s = BbSettings::Get();
-    if (s.osk_place_x < 0.0f || s.osk_place_y < 0.0f) {
-        return false;
-    }
-    x = s.osk_place_x;
-    y = s.osk_place_y;
-    return true;
-}
-
-} // namespace ui::osk::host

@@ -4,7 +4,6 @@
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #include "bbport_invite.h"
-#include "osk_overlay.h"
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -17,7 +16,6 @@
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
 #include <cstring>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <chrono>
@@ -35,6 +33,12 @@
 #include "sdl_window.h"
 #include "lbp3_record.h" // lbp3 (merge M-R7)
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#define BBGPU_VK_LOG(...) __android_log_print(ANDROID_LOG_INFO, "LBPMobile", __VA_ARGS__)
+#else
+#define BBGPU_VK_LOG(...) ((void)0)
+#endif
 
 // bbport: input freshness (BB_LATENCY_LOG=1 or BB_FRAME_STATS=1): how often the window thread
 // takes the input events and how old they are when the game reads the pad, every 5 seconds.
@@ -259,6 +263,13 @@ std::thread g_window_thread;
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
+// iOS: UIKit, like Android, requires the window and the event pump on the main thread.
+#if defined(__ANDROID__) || defined(__APPLE__)
+bool g_android_window_requested = false;
+std::string g_android_title;
+int g_android_width = 0, g_android_height = 0;
+std::atomic_bool g_android_game_done{false};
+#endif
 } // namespace
 
 u32 BbDisplayRefreshHz() {
@@ -313,6 +324,17 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     const bool known = !host_size && output >= 0 && output < int(std::size(BbSettings::OutputWidths));
     const s32 width = known ? BbSettings::OutputWidths[output] : config->width;
     const s32 height = known ? BbSettings::OutputHeights[output] : config->height;
+#if defined(__ANDROID__) || defined(__APPLE__)
+    {
+        std::unique_lock lock{g_window_mutex};
+        g_android_title = title;
+        g_android_width = width;
+        g_android_height = height;
+        g_android_window_requested = true;
+        g_window_cv.notify_all();
+        g_window_cv.wait(lock, [] { return g_window_ready; });
+    }
+#else
     g_window_thread = std::thread([title, width, height] {
         // (input measurement: see bbgpu_input_note_read)
         Common::SetCurrentThreadName("bb:window");
@@ -343,10 +365,169 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
     }
+#endif
     Core::Loader::SymbolsResolver resolver;
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
+    return 0;
+}
+
+#if defined(__ANDROID__) || defined(__APPLE__)
+extern "C" int bbgpu_android_run_game(int (*game_main)(int, char**), int argc, char** argv) {
+    // SDL requires video creation and event pumping on its main thread (Android's
+    // SDL_main; on iOS SDL_RunApp hands ios_main.c's main to SDL_main there). The
+    // game can initialize on a worker while this thread waits for its window request.
+    {
+        std::scoped_lock lock{g_window_mutex};
+        g_android_window_requested = false;
+        g_window_ready = false;
+        g_android_game_done.store(false);
+    }
+    int result = 0;
+    std::thread game([&] {
+        result = game_main(argc, argv);
+        {
+            std::scoped_lock done_lock{g_window_mutex};
+            g_android_game_done.store(true);
+        }
+        g_window_cv.notify_all();
+    });
+    std::unique_lock lock{g_window_mutex};
+    g_window_cv.wait(lock, [] { return g_android_window_requested || g_android_game_done.load(); });
+    if (!g_android_window_requested) {
+        lock.unlock();
+        game.join();
+        return result;
+    }
+    const auto title = g_android_title;
+    const int width = g_android_width, height = g_android_height;
+    lock.unlock();
+    Common::SetCurrentThreadName("bb:window");
+    auto* window = new Frontend::WindowSDL(width, height, title.c_str());
+    {
+        std::scoped_lock ready_lock{g_window_mutex};
+        g_window = window;
+        g_window_ready = true;
+    }
+    g_window_cv.notify_all();
+    while (!g_android_game_done.load() && window->PollEvents()) {
+        NoteInputPump();
+        SDL_Delay(1);
+    }
+    if (!g_android_game_done.load()) {
+        Lbp3Record::Shutdown();
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+    game.join();
+    delete window;
+    g_window = nullptr;
+    SDL_Quit();
+    return result;
+}
+#endif
+
+#if defined(__APPLE__)
+// VK_NO_PROTOTYPES keeps the dispatcher the only usual way in, but MoltenVK is linked
+// statically into this executable: its entry point is a plain symbol here, declared for
+// the direct init below (no dylib to dlopen in a sandboxed iOS app).
+extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* pName);
+#endif
+
+extern "C" int bbgpu_vulkan_ready(void) {
+    // The renderer targets Vulkan 1.3: timeline semaphores, dynamic rendering and
+    // synchronization2 are core to it. Ask the loader/driver this process actually sees,
+    // using device proc addresses (not just the HPP dispatcher cache, which can hide
+    // 1.2/1.3 entry points when the instance was created at an older API version).
+    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    if (!d.vkGetInstanceProcAddr) {
+#if defined(__APPLE__)
+        // MoltenVK is linked statically into this executable (App Store rules allow no
+        // dylib), so its entry point is a plain symbol here - a direct call, no
+        // dlopen/dlsym round trip that finds no library on iOS.
+        d.init(vkGetInstanceProcAddr);
+#else
+        vk::detail::DynamicLoader loader;
+        d.init(loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
+#endif
+    }
+    if (!d.vkGetInstanceProcAddr) {
+        BBGPU_VK_LOG("Vulkan check: no vkGetInstanceProcAddr in this process");
+        return 0;
+    }
+
+    uint32_t loader_api = VK_API_VERSION_1_0;
+    auto enumerate_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        d.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+    if (enumerate_version) enumerate_version(&loader_api);
+    BBGPU_VK_LOG("Vulkan loader version: %u.%u", VK_API_VERSION_MAJOR(loader_api),
+                 VK_API_VERSION_MINOR(loader_api));
+
+    vk::ApplicationInfo app_info{};
+    app_info.apiVersion = VK_API_VERSION_1_3;
+    vk::InstanceCreateInfo instance_ci{};
+    instance_ci.pApplicationInfo = &app_info;
+    auto instance_rv = vk::createInstanceUnique(instance_ci);
+    if (instance_rv.result != vk::Result::eSuccess) {
+        BBGPU_VK_LOG("Vulkan createInstance(1.3) failed: %d; retrying with 1.0",
+                     static_cast<int>(instance_rv.result));
+        app_info.apiVersion = VK_API_VERSION_1_0;
+        instance_rv = vk::createInstanceUnique(instance_ci);
+        if (instance_rv.result != vk::Result::eSuccess) {
+            BBGPU_VK_LOG("Vulkan createInstance failed: %d", static_cast<int>(instance_rv.result));
+            return 0;
+        }
+    }
+    auto instance = std::move(instance_rv.value);
+    d.init(*instance);
+
+    auto devices_rv = instance->enumeratePhysicalDevices();
+    if (devices_rv.result != vk::Result::eSuccess || devices_rv.value.empty()) {
+        BBGPU_VK_LOG("Vulkan enumeratePhysicalDevices failed: %d count=%zu",
+                     static_cast<int>(devices_rv.result), devices_rv.value.size());
+        return 0;
+    }
+    BBGPU_VK_LOG("Vulkan physical devices: %zu", devices_rv.value.size());
+
+    for (const auto& physical_device : devices_rv.value) {
+        const auto families = physical_device.getQueueFamilyProperties();
+        uint32_t family = UINT32_MAX;
+        for (uint32_t i = 0; i < families.size(); i++) {
+            if (families[i].queueFlags & vk::QueueFlagBits::eGraphics) { family = i; break; }
+        }
+        if (family == UINT32_MAX) continue;
+
+        float priority = 1.0f;
+        vk::DeviceQueueCreateInfo queue_ci{};
+        queue_ci.queueFamilyIndex = family;
+        queue_ci.queueCount = 1;
+        queue_ci.pQueuePriorities = &priority;
+        vk::DeviceCreateInfo device_ci{};
+        device_ci.queueCreateInfoCount = 1;
+        device_ci.pQueueCreateInfos = &queue_ci;
+        auto device_rv = physical_device.createDeviceUnique(device_ci);
+        if (device_rv.result != vk::Result::eSuccess) {
+            BBGPU_VK_LOG("Vulkan createDevice failed: %d", static_cast<int>(device_rv.result));
+            continue;
+        }
+        auto device = std::move(device_rv.value);
+        d.init(*device);
+
+        const VkDevice vk_device = static_cast<VkDevice>(*device);
+        auto has = [&](const char* name) {
+            return d.vkGetDeviceProcAddr(vk_device, name) != nullptr;
+        };
+        const bool ready =
+            has("vkGetSemaphoreCounterValue") && has("vkWaitSemaphores") &&
+            has("vkSignalSemaphore") && has("vkGetBufferDeviceAddress") &&
+            has("vkCmdBeginRendering") && has("vkCmdEndRendering") &&
+            has("vkCmdPipelineBarrier2") && has("vkQueueSubmit2") &&
+            has("vkCmdCopyBuffer2") && has("vkCmdDrawIndirectCount") &&
+            has("vkResetQueryPool");
+        BBGPU_VK_LOG("Vulkan 1.3 device entry points: %s", ready ? "present" : "missing");
+        if (ready) return 1;
+    }
     return 0;
 }
 
@@ -398,7 +579,7 @@ static void KernelServiceThread(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         {
             std::unique_lock lock{m_asio_req};
-            cv_asio_req.wait(lock, stoken, [] { return asio_requests != 0; });
+            Common::CondvarWait(cv_asio_req, lock, stoken, [] { return asio_requests != 0; });
         }
         if (stoken.stop_requested()) break;
         io_context.run();
@@ -442,61 +623,26 @@ extern "C" int bbgpu_audio_muted(void) {
     return g_window && BbSettings::Get().mute_unfocused && !g_window->IsFocused() ? 1 : 0;
 }
 
-// The game's text dialog on the on-screen keyboard (osk_overlay.h). The keyboard's answer callback runs under the
-// overlay's lock, so it only stores the answer with its keyboard's id; the game's thread takes it (poll).
-namespace {
-std::mutex keyboard_mutex;
-struct KeyboardAnswer {
-    uint64_t id = 0;
-    int state = 0; // 1 confirmed, 2 cancelled
-    std::u16string text;
-} keyboard_answer;
-
-std::u16string Utf16Text(const uint16_t* text, size_t limit = 2048) {
-    std::u16string out;
-    for (size_t i = 0; text && i < limit && text[i]; ++i) out += char16_t(text[i]);
-    return out;
-}
-} // namespace
-
-extern "C" uint64_t bbgpu_keyboard_show(const BbKeyboardRequest* request) {
-    // No overlay (its Vulkan side failed to start): nothing would draw or close the keyboard, so there is none.
-    if (!g_window || !request || !BbOverlay::Ready()) return 0;
-    ui::osk::Request r;
-    r.title = Utf16Text(request->title, 128);
-    r.text = Utf16Text(request->text, request->max_length);
-    r.placeholder = Utf16Text(request->placeholder, 128);
-    r.maxLength = request->max_length;
-    r.multiline = request->multiline != 0;
-    r.password = request->password != 0;
-    r.enterLabel = request->enter_label;
-    r.player = request->player;
-    // keyboard_mutex until the id is known: an answer can't be stored for an id not yet set.
-    std::scoped_lock lock{keyboard_mutex};
-    auto id = std::make_shared<uint64_t>(0);
-    *id = ui::osk::Show(std::move(r), [id](const ui::osk::Answer& a) {
-        std::scoped_lock answer_lock{keyboard_mutex};
-        keyboard_answer = {*id, a.confirmed ? 1 : 2, a.text};
-    });
-    return *id;
+extern "C" int bbgpu_text_input_begin(const char* initial, const char* prompt) {
+    if (!g_window) return 0;
+    g_window->BeginTextInput(initial ? initial : "", prompt ? prompt : "Text");
+    return 1;
 }
 
-extern "C" int bbgpu_keyboard_poll(uint64_t id, uint16_t* out, uint32_t max, uint32_t* length) {
-    std::scoped_lock lock{keyboard_mutex};
-    if (!id || keyboard_answer.id != id || !keyboard_answer.state) return 0;
-    const int state = keyboard_answer.state;
-    const uint32_t n = std::min<uint32_t>(uint32_t(keyboard_answer.text.size()), max);
-    if (state == 1 && out) {
-        std::memcpy(out, keyboard_answer.text.data(), n * sizeof(uint16_t));
-        out[n] = 0; // always: the game's buffer holds max units and the NUL (as the text box's answer did)
+extern "C" void bbgpu_text_input_finish(int accept) {
+    if (g_window) g_window->FinishTextInput(accept != 0);
+}
+
+extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {
+    if (!g_window) return 2;
+    std::string text;
+    const int state = g_window->PollTextInput(text);
+    if (size) {
+        const size_t n = std::min<size_t>(text.size(), size - 1);
+        std::memcpy(out, text.data(), n);
+        out[n] = 0;
     }
-    if (length) *length = state == 1 ? n : 0;
-    keyboard_answer = {};
     return state;
-}
-
-extern "C" void bbgpu_keyboard_close(uint64_t id) {
-    ui::osk::Close(id);
 }
 
 extern "C" void bbgpu_mouse_take(BbMouseInput* out) {

@@ -37,7 +37,8 @@ static void host_check(int e) {
 }
 /* Waits use this clock for their deadlines. winpthreads condition variables accept only
  * CLOCK_REALTIME (pthread_condattr_setclock(CLOCK_MONOTONIC) fails with EINVAL). */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
+/* winpthreads and Darwin condition variables accept only CLOCK_REALTIME deadlines. */
 #define WAIT_CLOCK CLOCK_REALTIME
 #else
 #define WAIT_CLOCK CLOCK_MONOTONIC
@@ -51,14 +52,14 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
                               int32_t initial,int32_t maximum,const void *options) {
     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
     if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
-    Sema *s=calloc(1,sizeof(*s));
+    Sema *s=runtime_low_calloc(1,sizeof(*s));
     if (!s) return ERR(12);
     pthread_mutex_lock(&lock);
-    if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
+    if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); runtime_low_free(s); return ERR(28); }
     if (next_id>=registry_size) {
         size_t size=registry_size ? registry_size*2 : 1024;
-        Sema **grown=realloc(registry,size*sizeof(*grown));
-        if (!grown) { pthread_mutex_unlock(&lock); free(s); return ERR(12); }
+        Sema **grown=runtime_low_realloc(registry,size*sizeof(*grown));
+        if (!grown) { pthread_mutex_unlock(&lock); runtime_low_free(s); return ERR(12); }
         memset(grown+registry_size,0,(size-registry_size)*sizeof(*grown));
         registry=grown; registry_size=size;
     }
@@ -88,7 +89,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         Waiter w={.need=need};
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
+#ifndef __APPLE__
         host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
+#endif
         host_check(pthread_cond_init(&w.event,&attr));
         host_check(pthread_condattr_destroy(&attr));
         Waiter **tail=&s->first;
@@ -111,7 +114,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
         }
         host_check(pthread_cond_destroy(&w.event));
-        if (!--s->active && s->deleted) free(s);
+        if (!--s->active && s->deleted) runtime_low_free(s);
     }
     pthread_mutex_unlock(&lock);
     return result;
@@ -166,7 +169,7 @@ static ABI int32_t sem_delete(uint32_t id) {
     if (!s) { pthread_mutex_unlock(&lock); return ERR(3); }
     registry[id]=NULL; s->deleted=1; ++deleted;
     wake_all(s,ERR(13));
-    if (!s->active) free(s);
+    if (!s->active) runtime_low_free(s);
     pthread_mutex_unlock(&lock);
     return 0;
 }

@@ -7,10 +7,30 @@
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_state.h"
 #include "core/libraries/kernel/process.h"
+#include "runtime.h"
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+#include "cpu/bbcpu.h"
+#endif
 
 #include <magic_enum/magic_enum.hpp>
 
 namespace Libraries::AvPlayer {
+
+static void InvokeEventCallback(AvPlayerEventCallback callback, void* opaque,
+                                AvPlayerEvents event_id, s32 source_id, void* event_data) {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+    if (callback && bbcpu_is_guest(reinterpret_cast<uintptr_t>(callback))) {
+        runtime_thread_attach_host("avplayer");
+        const uint64_t args[4] = {reinterpret_cast<uintptr_t>(opaque),
+                                  static_cast<uint64_t>(event_id),
+                                  static_cast<uint64_t>(static_cast<int64_t>(source_id)),
+                                  reinterpret_cast<uintptr_t>(event_data)};
+        (void)bbcpu_call(reinterpret_cast<uintptr_t>(callback), 4, args);
+        return;
+    }
+#endif
+    callback(opaque, event_id, source_id, event_data);
+}
 
 void PS4_SYSV_ABI AvPlayerState::AutoPlayEventCallback(void* opaque, AvPlayerEvents event_id,
                                                        s32 source_id, void* event_data) {
@@ -92,7 +112,7 @@ void AvPlayerState::DefaultEventCallback(void* opaque, AvPlayerEvents event_id, 
     const auto callback = self->m_event_replacement.event_callback;
     const auto ptr = self->m_event_replacement.object_ptr;
     if (callback != nullptr) {
-        callback(ptr, event_id, 0, event_data);
+        InvokeEventCallback(callback, ptr, event_id, 0, event_data);
     }
 }
 
@@ -432,7 +452,7 @@ void AvPlayerState::EmitEvent(AvPlayerEvents event_id, void* event_data) {
     const auto callback = m_init_data.event_replacement.event_callback;
     if (callback) {
         const auto ptr = m_init_data.event_replacement.object_ptr;
-        callback(ptr, event_id, 0, event_data);
+        InvokeEventCallback(callback, ptr, event_id, 0, event_data);
     }
 }
 

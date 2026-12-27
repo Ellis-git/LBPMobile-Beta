@@ -13,6 +13,34 @@
 #include <sys/ucontext.h>
 #endif
 
+#if defined(ARCH_ARM64) && !defined(__APPLE__) && !defined(_WIN32)
+namespace {
+
+bool IsWriteFault(const unsigned char* context, std::size_t size) {
+    while (size >= sizeof(_aarch64_ctx)) {
+        const auto* record = reinterpret_cast<const _aarch64_ctx*>(context);
+        if (record->magic == 0 || record->size < sizeof(_aarch64_ctx) || record->size > size) {
+            return false;
+        }
+        if (record->magic == ESR_MAGIC && record->size >= sizeof(esr_context)) {
+            const auto* esr = reinterpret_cast<const esr_context*>(record);
+            return (esr->esr & (1ull << 6)) != 0;
+        }
+        if (record->magic == EXTRA_MAGIC && record->size >= sizeof(extra_context)) {
+            const auto* extra = reinterpret_cast<const extra_context*>(record);
+            if (extra->datap && extra->size) {
+                return IsWriteFault(reinterpret_cast<const unsigned char*>(extra->datap), extra->size);
+            }
+        }
+        context += record->size;
+        size -= record->size;
+    }
+    return false;
+}
+
+} // namespace
+#endif
+
 namespace Common {
 
 void* GetRip(void* ctx) {
@@ -22,6 +50,8 @@ void* GetRip(void* ctx) {
     return (void*)((ucontext_t*)ctx)->uc_mcontext->__ss.__rip;
 #elif defined(__APPLE__) && defined(ARCH_ARM64)
     return (void*)((ucontext_t*)ctx)->uc_mcontext->__ss.__pc;
+#elif defined(ARCH_ARM64)
+    return (void*)((ucontext_t*)ctx)->uc_mcontext.pc;
 #elif defined(__FreeBSD__)
     return (void*)((ucontext_t*)ctx)->uc_mcontext.mc_rip;
 #elif defined(ARCH_X86_64)
@@ -38,6 +68,8 @@ void IncrementRip(void* ctx, u64 length) {
     ((ucontext_t*)ctx)->uc_mcontext->__ss.__rip += length;
 #elif defined(__APPLE__) && defined(ARCH_ARM64)
     ((ucontext_t*)ctx)->uc_mcontext->__ss.__pc += length;
+#elif defined(ARCH_ARM64)
+    ((ucontext_t*)ctx)->uc_mcontext.pc += length;
 #elif defined(__FreeBSD__)
     ((ucontext_t*)ctx)->uc_mcontext.mc_rip += length;
 #elif defined(ARCH_X86_64)
@@ -56,6 +88,9 @@ void SetGpr(void* ctx, Gpr reg, u64 value) {
     (reg == Gpr::Rdi ? regs.__rdi : regs.__r10) = value;
 #elif defined(__APPLE__) && defined(ARCH_ARM64)
     // No x86 registers (and no SRT walker) here.
+    (void)ctx, (void)reg, (void)value;
+#elif defined(ARCH_ARM64)
+    // No x86 registers (and no SRT walker) on ARM64.
     (void)ctx, (void)reg, (void)value;
 #elif defined(__FreeBSD__)
     auto& regs = ((ucontext_t*)ctx)->uc_mcontext;
@@ -78,6 +113,9 @@ bool IsWriteError(void* ctx) {
     return ((ucontext_t*)ctx)->uc_mcontext.mc_err & 0x2;
 #elif defined(ARCH_X86_64)
     return ((ucontext_t*)ctx)->uc_mcontext.gregs[REG_ERR] & 0x2;
+#elif defined(ARCH_ARM64)
+    const auto* context = (const ucontext_t*)ctx;
+    return IsWriteFault(context->uc_mcontext.__reserved, sizeof(context->uc_mcontext.__reserved));
 #else
 #error "Unsupported architecture"
 #endif

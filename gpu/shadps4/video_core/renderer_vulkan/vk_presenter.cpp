@@ -180,7 +180,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     // bbport: frames are composed in RGBA8 (what frame generation reads and writes) and
     // blitted into the swapchain's format.
-    pp_pass.Create(device, FrameGenerator::ColorFormat);
+    pp_pass.Create(device, FrameGenerator::ColorFormat, num_images * 2 + 1,
+                   instance.MaxPushDescriptors() > 0);
     // bbport: the overlay draws over every presented image, generated ones included: its
     // vertex buffers must not be reused while one of them is still drawn.
     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format,
@@ -493,9 +494,9 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
 }
 
 // lbp3 (merge M-R8; their DumpCapturePng, F75 / PT4-REPORT): the presented image as a PNG, scaled down to at most
-// `max_width` pixels wide (by at least `min_factor`), encoded on a worker thread; `done` is called with whether the
-// file was written. Their effect capture (present_NN_<kind>.png in the capture folder) and the bug report's picture
-// (only when the player turned report_picture on) use it.
+// `max_width` pixels wide (by at least `min_factor`), encoded by the deferred scheduler operation; `done` is called
+// with whether the file was written. Their effect capture (present_NN_<kind>.png in the capture folder) and the bug
+// report's picture (only when the player turned report_picture on) use it.
 static void DumpCapturePng(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                            vk::Image image, vk::ImageLayout layout, u32 w, u32 h, bool bgr, std::string path,
                            u32 max_width = 960, u32 min_factor = 2, std::function<void(bool)> done = {}) {
@@ -541,20 +542,18 @@ static void DumpCapturePng(const Instance& instance, Scheduler& scheduler, vk::C
             }
         }
         vmaDestroyBuffer(allocator, buffer, allocation);
-        std::thread([rgb = std::move(rgb), ow, oh, path, done] {
-            size_t len = 0;
-            void* png = tdefl_write_image_to_png_file_in_memory_ex(rgb.data(), int(ow), int(oh), 3, &len,
-                                                                   done ? 6 : 9, MZ_FALSE);
-            bool written = false;
-            if (png) {
-                std::ofstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
-                written = bool(f.write(static_cast<const char*>(png), std::streamsize(len)));
-                mz_free(png);
-            }
-            if (done) {
-                done(written);
-            }
-        }).detach();
+        size_t len = 0;
+        void* png = tdefl_write_image_to_png_file_in_memory_ex(rgb.data(), int(ow), int(oh), 3, &len,
+                                                               done ? 6 : 9, MZ_FALSE);
+        bool written = false;
+        if (png) {
+            std::ofstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+            written = bool(f.write(static_cast<const char*>(png), std::streamsize(len)));
+            mz_free(png);
+        }
+        if (done) {
+            done(written);
+        }
     });
 }
 
@@ -960,8 +959,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // bbport: a minimized window has no pixels on Windows (0x0); keep the swapchain and skip
     // presenting until the window is restored.
-    // lbppc (#114): SDL can still give the old size then (exclusive fullscreen): the surface itself says so.
-    if (window.GetWidth() == 0 || window.GetHeight() == 0 || swapchain.IsPaused()) {
+    if (window.GetWidth() == 0 || window.GetHeight() == 0) {
         free_frame();
         return;
     }
@@ -1250,10 +1248,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
     if (timing) {
         LbppcDrawPos::PresentStage(0);
     }
-    if (swapchain.PresentModeChanged()) { // lbppc: the menu's V-Sync, live
-        std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        swapchain.UpdatePresentMode();
-    }
     const bool acquired = swapchain.AcquireNextImage();
     if (timing) {
         LbppcDrawPos::PresentStage(1);
@@ -1501,17 +1495,13 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     }
     const float ratio = (float)width / (float)height;
 
-    s32 frame_width = width, frame_height = height;
+    expected_frame_height = height;
+    expected_frame_width = width;
     if (ratio > expected_ratio) {
-        frame_width = static_cast<s32>(height * expected_ratio);
+        expected_frame_width = static_cast<s32>(height * expected_ratio);
     } else {
-        frame_height = static_cast<s32>(width / expected_ratio);
+        expected_frame_height = static_cast<s32>(width / expected_ratio);
     }
-    if (frame_width <= 0 || frame_height <= 0) {
-        return; // lbppc (#114): 1 x 1 gives 1 x 0, an image no driver makes: as above
-    }
-    expected_frame_width = frame_width;
-    expected_frame_height = frame_height;
 }
 
 } // namespace Vulkan

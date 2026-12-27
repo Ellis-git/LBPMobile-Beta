@@ -23,6 +23,10 @@
 
 namespace Vulkan {
 
+static constexpr std::array MaskFillDescriptorPoolSizes = {
+    vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
+};
+
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
     case AmdGpu::ImageType::Color1D:
@@ -138,7 +142,9 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
 }
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
+    : instance{instance_}, scheduler{scheduler_},
+      mask_fill_desc_heap{instance_, scheduler_.GetWorkSemaphore(), MaskFillDescriptorPoolSizes},
+      staging_pool{instance_, scheduler_} {
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -958,6 +964,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
 void Runtime::MaskFillImage(VideoCore::Image* dst, u32 mask, u32 value) {
     scheduler.EndRendering();
     const vk::Device device = instance.GetDevice();
+    const bool use_push_descriptors = instance.MaxPushDescriptors() > 0;
     if (!mask_fill_pipeline) {
         const vk::DescriptorSetLayoutBinding binding{
             .binding = 0,
@@ -966,7 +973,8 @@ void Runtime::MaskFillImage(VideoCore::Image* dst, u32 mask, u32 value) {
             .stageFlags = vk::ShaderStageFlagBits::eCompute,
         };
         auto set_layout = device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = use_push_descriptors ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                                          : vk::DescriptorSetLayoutCreateFlags{},
             .bindingCount = 1,
             .pBindings = &binding,
         });
@@ -1010,16 +1018,34 @@ void Runtime::MaskFillImage(VideoCore::Image* dst, u32 mask, u32 value) {
     }
     const vk::Extent3D extent = dst->backing->image.image_ci.extent;
     const std::array<u32, 4> push{extent.width, extent.height, mask, value};
-    scheduler.Record([pipeline = *mask_fill_pipeline, layout = *mask_fill_layout, view,
-                      push](vk::CommandBuffer cmdbuf) {
+    vk::DescriptorSet descriptor_set{};
+    if (!use_push_descriptors) {
+        descriptor_set = mask_fill_desc_heap.Commit(*mask_fill_set_layout);
         const vk::DescriptorImageInfo image_info{.imageView = view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::WriteDescriptorSet write{.dstBinding = 0,
+        const vk::WriteDescriptorSet write{.dstSet = descriptor_set,
+                                           .dstBinding = 0,
                                            .descriptorCount = 1,
                                            .descriptorType = vk::DescriptorType::eStorageImage,
                                            .pImageInfo = &image_info};
+        device.updateDescriptorSets(write, {});
+    }
+    scheduler.Record([pipeline = *mask_fill_pipeline, layout = *mask_fill_layout, view,
+                      use_push_descriptors, descriptor_set, push](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, write);
+        if (use_push_descriptors) {
+            const vk::DescriptorImageInfo image_info{.imageView = view,
+                                                     .imageLayout = vk::ImageLayout::eGeneral};
+            const vk::WriteDescriptorSet write{
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageImage,
+                .pImageInfo = &image_info,
+            };
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, write);
+        } else {
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, descriptor_set, {});
+        }
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                              push.data());
         cmdbuf.dispatch((push[0] + 7) / 8, (push[1] + 7) / 8, 1);

@@ -32,6 +32,13 @@ concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
 
 template <VulkanHandleType HandleType>
 void SetObjectName(vk::Device device, const HandleType& handle, std::string_view debug_name) {
+#ifdef __ANDROID__
+    // Object names are diagnostic only; avoid optional debug-utils calls on Android drivers.
+    (void)device;
+    (void)handle;
+    (void)debug_name;
+    return;
+#else
     const vk::DebugUtilsObjectNameInfoEXT name_info = {
         .objectType = HandleType::objectType,
         .objectHandle = reinterpret_cast<u64>(static_cast<typename HandleType::NativeType>(handle)),
@@ -41,6 +48,7 @@ void SetObjectName(vk::Device device, const HandleType& handle, std::string_view
     if (result != vk::Result::eSuccess) {
         LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(result));
     }
+#endif
 }
 
 template <VulkanHandleType HandleType, typename... Args>

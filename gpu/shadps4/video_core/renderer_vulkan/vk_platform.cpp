@@ -15,6 +15,7 @@
 
 #include <vector>
 #include <fmt/ranges.h>
+#include <SDL3/SDL_vulkan.h>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -26,6 +27,10 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+// VK_NO_PROTOTYPES keeps the dispatcher the only usual way in, but MoltenVK is linked
+// statically into this executable: its entry point is a plain symbol, declared for the
+// direct init in CreateInstance (no dylib to dlopen in a sandboxed iOS app).
+extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* pName);
 #endif
 
 namespace Vulkan {
@@ -117,6 +122,18 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& e
             UNREACHABLE();
         }
     }
+#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
+    // Let SDL use the Vulkan loader it initialized for this SDL_WINDOW_VULKAN window.
+    if (window_info.type == Frontend::WindowSystemType::Android) {
+        VkSurfaceKHR sdl_surface{};
+        if (!SDL_Vulkan_CreateSurface(emu_window.GetSDLWindow(), static_cast<VkInstance>(instance),
+                                      nullptr, &sdl_surface)) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "Failed to initialize Android surface through SDL: {}", SDL_GetError());
+            UNREACHABLE();
+        }
+        surface = vk::SurfaceKHR{sdl_surface};
+    }
 #endif
 
     if (!surface) {
@@ -189,13 +206,27 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
     case Frontend::WindowSystemType::Metal:
         extensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
         break;
+#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
+    case Frontend::WindowSystemType::Android:
+    {
+        Uint32 count = 0;
+        const char* const* sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&count);
+        if (!sdl_extensions) {
+            LOG_CRITICAL(Render_Vulkan, "Failed to get Vulkan instance extensions from SDL: {}",
+                         SDL_GetError());
+            UNREACHABLE();
+        }
+        extensions.insert(extensions.end(), sdl_extensions, sdl_extensions + count);
+        break;
+    }
 #endif
     default:
         LOG_ERROR(Render_Vulkan, "Presentation not supported on this platform");
         break;
     }
 
-    if (window_type != Frontend::WindowSystemType::Headless) {
+    if (window_type != Frontend::WindowSystemType::Headless &&
+        window_type != Frontend::WindowSystemType::Android) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     }
 
@@ -273,9 +304,16 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
 #endif
 
+#if defined(__APPLE__)
+    // MoltenVK is linked statically into the executable (no dylib on iOS): its entry
+    // point is a plain symbol, so skip the DynamicLoader's dlopen/dlsym - there is no
+    // library file to open in a sandboxed app and dlsym(NULL) is not portable.
+    VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
+#else
     static vk::detail::DynamicLoader dl;
     VULKAN_HPP_DEFAULT_DISPATCHER.init(
         dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
+#endif
 
     const auto [available_version_result, available_version] =
         VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion
@@ -283,10 +321,20 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
             : vk::ResultValue(vk::Result::eSuccess, VK_API_VERSION_1_0);
     ASSERT_MSG(available_version_result == vk::Result::eSuccess,
                "Failed to query Vulkan API version: {}", vk::to_string(available_version_result));
+    // The loader's advertised version caps which entry points vkGetInstanceProcAddr returns,
+    // but the driver underneath can be newer than the loader. Ask for the version the renderer
+    // needs; if the loader refuses, the retry below falls back to what it advertises.
+    u32 requested_version = available_version;
+#ifdef __ANDROID__
+    if (TargetVulkanApiVersion > requested_version) {
+        requested_version = TargetVulkanApiVersion;
+    }
+#else
     ASSERT_MSG(available_version >= TargetVulkanApiVersion,
                "Vulkan {}.{} is required, but only {}.{} is supported by instance!",
                VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
                VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version));
+#endif
 
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
     auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
@@ -296,12 +344,12 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         vendor->AppendInstanceExtensions(extensions);
     }
 
-    const vk::ApplicationInfo application_info = {
+    vk::ApplicationInfo application_info = {
         .pApplicationName = "shadPS4",
         .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
         .pEngineName = "shadPS4 Vulkan",
         .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = available_version,
+        .apiVersion = requested_version,
     };
 
     const std::string extensions_string = fmt::format("{}", fmt::join(extensions, ", "));
@@ -422,6 +470,19 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     };
 
     auto [instance_result, instance] = vk::createInstanceUnique(instance_ci_chain.get());
+#ifdef __ANDROID__
+    if (instance_result == vk::Result::eErrorIncompatibleDriver &&
+        requested_version != available_version) {
+        LOG_WARNING(Render_Vulkan,
+                    "The loader refused Vulkan {}.{} (it reports {}.{}); trying its version",
+                    VK_VERSION_MAJOR(requested_version), VK_VERSION_MINOR(requested_version),
+                    VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version));
+        application_info.apiVersion = available_version;
+        auto retry = vk::createInstanceUnique(instance_ci_chain.get());
+        instance_result = retry.result;
+        instance = std::move(retry.value);
+    }
+#endif
     ASSERT_MSG(instance_result == vk::Result::eSuccess, "Failed to create instance: {}",
                vk::to_string(instance_result));
 

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
 #include "lbp3_ui_style.h"
 
 #include "imgui_internal.h" // ShadeVertsLinearColorGradientKeepAlpha, ImCos / ImSin
@@ -9,16 +8,23 @@
 #define LBP3_FONT_SECTION ".section .rdata,\"dr\"\n"
 #define LBP3_FONT_HIDE(name) ""
 #define LBP3_FONT_END ".text\n"
+#define LBP3_FONT_SYM(name) name
+#elif defined(__APPLE__)
+#define LBP3_FONT_SECTION ".section __TEXT,__const\n"
+#define LBP3_FONT_HIDE(name) ""
+#define LBP3_FONT_END ""
+#define LBP3_FONT_SYM(name) "_" name
 #else
 #define LBP3_FONT_SECTION ".section .rodata\n"
 #define LBP3_FONT_HIDE(name) ".hidden " name "\n"
 #define LBP3_FONT_END ".previous\n"
+#define LBP3_FONT_SYM(name) name
 #endif
 // `sym` .. `sym`_end: the bytes of third_party/fonts/`file`.
 #define LBP3_EMBED_FONT(sym, file)                                                                     \
     asm(LBP3_FONT_SECTION ".balign 16\n" LBP3_FONT_HIDE(#sym) LBP3_FONT_HIDE(#sym "_end")               \
-        ".global " #sym "\n" #sym ":\n.incbin \"" LBP3_FONT_DIR "/" file "\"\n"                         \
-        ".global " #sym "_end\n" #sym "_end:\n" LBP3_FONT_END);                                         \
+        ".globl " LBP3_FONT_SYM(#sym) "\n" LBP3_FONT_SYM(#sym) ":\n.incbin \"" LBP3_FONT_DIR "/" file "\"\n" \
+        ".globl " LBP3_FONT_SYM(#sym "_end") "\n" LBP3_FONT_SYM(#sym "_end") ":\n" LBP3_FONT_END);      \
     extern "C" const unsigned char sym[];                                                              \
     extern "C" const unsigned char sym##_end[];
 LBP3_EMBED_FONT(lbp3_font_regular, "Inter-Regular.ttf")
@@ -39,7 +45,6 @@ ImFont* font_semibold = nullptr;
 ImFont* font_display = nullptr;
 ImFont* font_display_bold = nullptr;
 ImFont* font_hand = nullptr;
-ImFont* font_keyboard_text = nullptr;
 } // namespace
 
 // Dark, flat and rounded, with one accent colour: not ImGui's default debug look.
@@ -99,7 +104,7 @@ void ApplyTheme(ImGuiStyle& style) {
     c[ImGuiCol_ResizeGripActive] = ImVec4(0, 0, 0, 0);
 }
 
-void LoadFonts(ImGuiIO& io, const unsigned char* fallback, int fallback_size) {
+void LoadFonts(ImGuiIO& io) {
     // Inter for the text (regular; semibold for headings), each with Tabler's icons merged in.
     // ImGui 1.92 renders glyphs at any size on demand, so one font covers every text size.
     auto add_font = [&](const unsigned char* data, const unsigned char* end, bool icons = true) {
@@ -121,14 +126,6 @@ void LoadFonts(ImGuiIO& io, const unsigned char* fallback, int fallback_size) {
     font_display = add_font(lbp3_font_display, lbp3_font_display_end);
     font_display_bold = add_font(lbp3_font_display_bold, lbp3_font_display_bold_end);
     font_hand = add_font(lbp3_font_hand, lbp3_font_hand_end, false);
-    // The on-screen keyboard's text holds whatever is typed: what Inter lacks comes from the fallback (DejaVu Sans).
-    font_keyboard_text = add_font(lbp3_font_regular, lbp3_font_regular_end, false);
-    if (fallback && fallback_size > 0) {
-        ImFontConfig merge;
-        merge.FontDataOwnedByAtlas = false;
-        merge.MergeMode = true;
-        io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(fallback), fallback_size, BodySize, &merge);
-    }
 }
 
 ImFont* Regular() {
@@ -137,9 +134,6 @@ ImFont* Regular() {
 
 ImFont* Semibold() {
     return font_semibold;
-}
-ImFont* KeyboardText() {
-    return font_keyboard_text;
 }
 
 ImFont* Display() {

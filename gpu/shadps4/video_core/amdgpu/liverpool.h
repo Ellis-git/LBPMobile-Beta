@@ -6,7 +6,6 @@
 #include <cstdlib>
 
 #include <condition_variable>
-#include <cstdio>
 #include <deque>
 #include <coroutine>
 #include <exception>
@@ -18,11 +17,11 @@
 #include <queue>
 
 #include "common/assert.h"
+#include "common/polyfill_thread.h"
 #include "common/slot_vector.h"
 #include "common/types.h"
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
-#include "video_core/amdgpu/lbppc_cp_watch.h"
 #include "video_core/amdgpu/regs.h"
 
 namespace Vulkan {
@@ -148,7 +147,6 @@ public:
                 ++num_commands;
                 submit_cv.notify_one();
             }
-            LbppcCpWatch::CommandWait watch; // lbppc: the freeze watchdog counts this thread
             sem.acquire();
         } else {
             std::scoped_lock lk{submit_mutex};
@@ -190,10 +188,6 @@ public:
     std::thread::id GetGpuCommandProcessorThread() {
         return gpu_id;
     }
-
-    /// lbppc: what the command processor and the guest's submit calls wait for now (LbppcCpWatch), as text
-    /// lines into `out`: the freeze watchdog (LBPPC_CP_WATCHDOG) and the hang report (lbp3gpu_hang_report).
-    void WatchReport(std::FILE* out, double stuck_seconds);
 
 #if defined(__linux__) || defined(_WIN32)
     u32 GetGpuCommandProcessorThreadId() {
@@ -282,10 +276,6 @@ private:
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
     std::jthread process_thread{};
-    /// lbppc: LBPPC_CP_WATCHDOG=<seconds> (default 10, 0 = off): logs a wait that lasts (WatchReport).
-    /// Declared after process_thread: stopped and joined first.
-    std::jthread watch_thread{};
-    void WatchLoop(std::stop_token stoken, u32 seconds);
     std::atomic<u32> num_submits{};
     /// lbp3: false from a submission until its draws and deferred fences are done (stage A
     /// decrements num_submits once it has decoded a submission, before that). Under

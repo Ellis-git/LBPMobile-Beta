@@ -1,13 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+﻿// SPDX-License-Identifier: GPL-2.0-or-later
 #include "lbp3_png.h"
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
-}
+#define STB_IMAGE_IMPLEMENTATION
+#include "../../third_party/stb/stb_image.h"
 
 namespace Lbp3Png {
 
@@ -17,44 +16,23 @@ constexpr int kMaxSide = 4096; // save icons are 228x128; anything far larger is
 
 bool DecodeRgba(const unsigned char* data, size_t size, Image& out) {
     out = {};
-    if (!data || !size || size > 64u << 20) {
+    if (!data || !size || size > (64u << 20)) {
         return false;
     }
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_PNG);
-    AVCodecContext* context = codec ? avcodec_alloc_context3(codec) : nullptr;
-    AVPacket* packet = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    bool ok = context && packet && frame && avcodec_open2(context, codec, nullptr) == 0 &&
-              av_new_packet(packet, int(size)) == 0;
-    if (ok) {
-        std::memcpy(packet->data, data, size);
-        ok = avcodec_send_packet(context, packet) == 0 && avcodec_send_packet(context, nullptr) == 0 &&
-             avcodec_receive_frame(context, frame) == 0 && frame->width > 0 && frame->height > 0 &&
-             frame->width <= kMaxSide && frame->height <= kMaxSide;
+    int w = 0;
+    int h = 0;
+    int comp = 0;
+    stbi_uc* rgba = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(data),
+                                          static_cast<int>(size), &w, &h, &comp, 4);
+    if (!rgba || w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) {
+        if (rgba) stbi_image_free(rgba);
+        return false;
     }
-    if (ok) {
-        SwsContext* sws = sws_getContext(frame->width, frame->height, AVPixelFormat(frame->format),
-                                         frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_POINT,
-                                         nullptr, nullptr, nullptr);
-        ok = sws != nullptr;
-        if (ok) {
-            out.width = frame->width;
-            out.height = frame->height;
-            out.rgba.resize(size_t(out.width) * out.height * 4);
-            uint8_t* planes[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
-            const int strides[4] = {out.width * 4, 0, 0, 0};
-            ok = sws_scale(sws, frame->data, frame->linesize, 0, frame->height, planes, strides) ==
-                 frame->height;
-            sws_freeContext(sws);
-        }
-    }
-    av_frame_free(&frame);
-    av_packet_free(&packet);
-    avcodec_free_context(&context);
-    if (!ok) {
-        out = {};
-    }
-    return ok;
+    out.width = w;
+    out.height = h;
+    out.rgba.assign(rgba, rgba + (static_cast<size_t>(w) * static_cast<size_t>(h) * 4));
+    stbi_image_free(rgba);
+    return true;
 }
 
 bool LoadRgba(const char* path, Image& out) {

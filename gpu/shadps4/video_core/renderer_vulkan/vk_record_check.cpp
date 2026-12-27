@@ -28,6 +28,10 @@ namespace {
 u32 ThreadId() {
 #ifdef _WIN32
     return u32(GetCurrentThreadId());
+#elif defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    return u32(tid);
 #else
     return u32(gettid());
 #endif

@@ -21,6 +21,7 @@
 #include <tsl/robin_map.h>
 
 #include "common/lru_cache.h"
+#include "common/polyfill_thread.h"
 #include "common/multi_level_page_table.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
@@ -190,8 +191,8 @@ public:
     /// lbp3: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
         const Image& image = slot_images[image_id];
-        const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
-                              .load(std::memory_order_acquire);
+        const u32 flags = __atomic_load_n(reinterpret_cast<const u32*>(&image.flags),
+                                          __ATOMIC_ACQUIRE);
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
@@ -214,8 +215,8 @@ public:
         // racing with this check races the same way with the locked path.
         if (!Lbp3Toggle::Disabled(Lbp3Toggle::UpdateImageFastPath)) {
             const Image& image = slot_images[image_id];
-            const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
-                                  .load(std::memory_order_acquire);
+            const u32 flags = __atomic_load_n(reinterpret_cast<const u32*>(&image.flags),
+                                              __ATOMIC_ACQUIRE);
             constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
             // Images sharing memory with another take the locked path: SynchronizeAlias.
@@ -424,7 +425,7 @@ public:
     /// A written buffer binding (BufferCache::ObtainBuffer); the active fill's own destination
     /// is left to EndSurfaceFill.
     void NoteArenaShaderWrite(VAddr address, u64 size);
-    /// lbp3 F113 MASKSKIP (LBPPC_F113_MASKSKIP=1 skip, =2 verify only): a masked surface fill whose
+    /// lbp3 F113 MASKSKIP (LBP3_F113_MASKSKIP=1 skip, =2 verify only): a masked surface fill whose
     /// masked bits the arena range already holds (the same fill ran last frame, no arena write
     /// since) rewrites the same bytes. True when [address, address+size) is such a range.
     static u32 MaskSkipMode();
@@ -719,22 +720,16 @@ private:
     ImageId last_masked_image{}; ///< lbp3 F82: target of the last applied masked fill
     /// LBP3_DEFER_RT_REFRESH=1 turns the deferral of mid-frame reuploads on (LBPPC default off, M-R4).
     const bool defer_rt_refresh;
-    /// lbp3: deferred readbacks: the images the game reads back each frame are copied without the
-    /// GPU thread waiting for the GPU (Scheduler::Finish) each time. lbppc: on by default, as
-    /// LittleBigPlanet 3 PC 0.1.1 ran (its run.py set them from lbp3.ini deferred_readback /
-    /// stale_readback, both 1 unless changed); in 0.2.0 nothing set them, and these waits were about
-    /// a quarter of the GPU thread's time in the Ziggurat Grand Hall. LBPPC_DEFERRED_READBACK=0 off.
     const bool deferred_readbacks = [] {
-        const char* value = std::getenv("LBPPC_DEFERRED_READBACK");
-        return !(value && value[0] == '0');
+        const char* value = std::getenv("LBP3_DEFERRED_READBACK");
+        return value && value[0] == '1';
     }();
-    /// lbp3: stale readbacks (needs deferred readbacks). A pending copy only blocks CPU
+    /// lbp3: LBP3_STALE_READBACK=1 (needs deferred readbacks). A pending copy only blocks CPU
     /// writes: CPU reads see the version the GPU published last (one frame late) instead of
-    /// waiting for the GPU. Writes still wait, so no byte is lost. lbppc: on by default, as
-    /// 0.1.1 ran; LBPPC_STALE_READBACK=0 off.
+    /// waiting for the GPU. Writes still wait, so no byte is lost.
     const bool stale_readbacks = deferred_readbacks && [] {
-        const char* value = std::getenv("LBPPC_STALE_READBACK");
-        return !(value && value[0] == '0');
+        const char* value = std::getenv("LBP3_STALE_READBACK");
+        return value && value[0] == '1';
     }();
     template <bool track>
     void WatchReadback(VAddr address, u64 size);

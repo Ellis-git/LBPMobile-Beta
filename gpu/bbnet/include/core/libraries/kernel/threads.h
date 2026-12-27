@@ -3,8 +3,12 @@
 #pragma once
 #include <functional>
 #include <mutex>
+#ifdef __ANDROID__
+#include "bbnet/android_thread_compat.h"
+#else
 #include <stop_token>
 #include <thread>
+#endif
 #include "common/types.h"
 #include "core/libraries/kernel/threads/pthread.h"
 

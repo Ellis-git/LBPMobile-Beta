@@ -9,11 +9,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string_view>
 #include <utility>
 
 #include "common/assert.h"
+#include "common/polyfill_thread.h"
 #include "core/libraries/avplayer/avplayer.h"
 #include "core/libraries/avplayer/avplayer_common.h"
 #include "core/libraries/avplayer/avplayer_data_streamer.h"
@@ -126,7 +126,9 @@ public:
     template <class Pred>
     bool Wait(std::stop_token stop, Pred pred) {
         std::unique_lock lock(m_mutex);
-        return m_cv.wait(lock, std::move(stop), std::move(pred));
+        // The NDK's libc++ has no stop-token overload of condition_variable::wait.
+        Common::CondvarWait(m_cv, lock, stop, [&] { return pred() || stop.stop_requested(); });
+        return stop.stop_requested();
     }
 
     template <class Pred, class Rep, class Period>

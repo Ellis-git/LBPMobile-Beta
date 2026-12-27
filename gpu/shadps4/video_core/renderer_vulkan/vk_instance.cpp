@@ -10,15 +10,11 @@
 #include "common/types.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
-#include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
-#include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_fsr4vk.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
-// After vk_common.h (through the headers above): its VK_ENABLE_BETA_EXTENSIONS must come before vulkan_core.h.
-#include "bbport_intel_pipelines.h"
 
 #include <vk_mem_alloc.h>
 
@@ -207,7 +203,10 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
                VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
                VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion));
 
-    CreateDevice();
+    if (!CreateDevice()) {
+        LOG_CRITICAL(Render_Vulkan, "Failed to create the Vulkan device; cannot start the GPU");
+        std::abort();
+    }
     CollectPhysicalMemoryInfo();
     CollectImageFormatInfo();
     CollectToolingInfo();
@@ -282,27 +281,94 @@ std::string Instance::GetDriverVersionName() {
 }
 
 bool Instance::CreateDevice() {
-    const vk::StructureChain feature_chain = physical_device.getFeatures2<
-        vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
-        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
-        vk::PhysicalDeviceRobustness2FeaturesEXT,
-        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
-        vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
-        vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
-        vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
-        vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
-        vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
-        vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT,
-        vk::PhysicalDeviceDescriptorBufferFeaturesEXT,
-        vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDevicePresentIdFeaturesKHR,
-        vk::PhysicalDeviceAntiLagFeaturesAMD, vk::PhysicalDevicePresentWaitFeaturesKHR>();
+    const auto has_extension = [this](const char* name) {
+        return std::any_of(available_extensions.begin(), available_extensions.end(),
+                           [name](const std::string& ext) { return ext == name; });
+    };
+
+    // Only ask the driver for feature structs whose extensions it advertises. Handing a
+    // driver structs for extensions it does not have has crashed the Vulkan passthrough on
+    // Android, and the values would be meaningless anyway. Unlinked structs read as zero.
+    auto feature_chain = vk::StructureChain{
+        vk::PhysicalDeviceFeatures2{},
+        vk::PhysicalDeviceVulkan11Features{},
+        vk::PhysicalDeviceVulkan12Features{},
+        vk::PhysicalDeviceVulkan13Features{},
+        vk::PhysicalDeviceRobustness2FeaturesEXT{},
+        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{},
+        vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT{},
+        vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT{},
+        vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR{},
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT{},
+        vk::PhysicalDeviceShaderClockFeaturesKHR{},
+        vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR{},
+        vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE{},
+        vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT{},
+        vk::PhysicalDeviceDescriptorBufferFeaturesEXT{},
+        vk::PhysicalDeviceFaultFeaturesEXT{},
+        vk::PhysicalDevicePresentIdFeaturesKHR{},
+        vk::PhysicalDeviceAntiLagFeaturesAMD{},
+        vk::PhysicalDevicePresentWaitFeaturesKHR{},
+    };
+    if (!has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceRobustness2FeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT>();
+    }
+    if (!has_extension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+    }
+    if (!has_extension(VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
+    }
+    if (!has_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+    }
+    if (!has_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
+    }
+    if (!has_extension(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>();
+    }
+    if (!has_extension(VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceDescriptorBufferFeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+    }
+    if (!has_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDevicePresentIdFeaturesKHR>();
+    }
+    if (!has_extension(VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDeviceAntiLagFeaturesAMD>();
+    }
+    if (!has_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+        feature_chain.unlink<vk::PhysicalDevicePresentWaitFeaturesKHR>();
+    }
+    physical_device.getFeatures2(&feature_chain.get<vk::PhysicalDeviceFeatures2>());
     features = feature_chain.get().features;
 
-    const vk::StructureChain properties_chain = physical_device.getProperties2<
-        vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
-        vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
-        vk::PhysicalDevicePushDescriptorPropertiesKHR>();
+    auto properties_chain = vk::StructureChain{
+        vk::PhysicalDeviceProperties2{},
+        vk::PhysicalDeviceVulkan11Properties{},
+        vk::PhysicalDeviceVulkan12Properties{},
+        vk::PhysicalDeviceVulkan13Properties{},
+        vk::PhysicalDevicePushDescriptorPropertiesKHR{},
+    };
+    if (!has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+        properties_chain.unlink<vk::PhysicalDevicePushDescriptorPropertiesKHR>();
+    }
+    physical_device.getProperties2(&properties_chain.get<vk::PhysicalDeviceProperties2>());
     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
     vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
     vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
@@ -330,24 +396,30 @@ bool Instance::CreateDevice() {
         return false;
     };
 
-    // Required
+    // Required. The swapchain is mandatory; the others have fallbacks in the renderer
+    // (regular descriptor sets for push descriptors), so a driver without them still runs.
     ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    ASSERT_MSG(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    ASSERT_MSG(add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}",
-               VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
-    ASSERT_MSG(add_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
-
+    if (!add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+        LOG_WARNING(Render_Vulkan, "Push descriptors unavailable: using regular descriptor sets");
+    }
+    if (!add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Vertex attribute divisor unavailable: instanced attributes use divisor 1");
+    }
+    const bool robustness2 = add_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     const auto robustness2_features = feature_chain.get<vk::PhysicalDeviceRobustness2FeaturesEXT>();
-    ASSERT_MSG(robustness2_features.robustBufferAccess2,
-               "Required Vulkan feature unavailable: robustBufferAccess2");
-    ASSERT_MSG(robustness2_features.robustImageAccess2,
-               "Required Vulkan feature unavailable: robustImageAccess2");
-    ASSERT_MSG(robustness2_features.nullDescriptor,
-               "Required Vulkan feature unavailable: nullDescriptor");
+    if (robustness2) {
+        ASSERT_MSG(robustness2_features.robustBufferAccess2,
+                   "Required Vulkan feature unavailable: robustBufferAccess2");
+        ASSERT_MSG(robustness2_features.robustImageAccess2,
+                   "Required Vulkan feature unavailable: robustImageAccess2");
+        ASSERT_MSG(robustness2_features.nullDescriptor,
+                   "Required Vulkan feature unavailable: nullDescriptor");
+    } else {
+        LOG_WARNING(Render_Vulkan,
+                    "Robustness2 unavailable: no null descriptors or out-of-bounds guards");
+    }
 
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
@@ -840,6 +912,26 @@ bool Instance::CreateDevice() {
     if (!present_wait) {
         device_chain.unlink<vk::PhysicalDevicePresentWaitFeaturesKHR>();
     }
+    if (!robustness2) {
+        device_chain.unlink<vk::PhysicalDeviceRobustness2FeaturesEXT>();
+    }
+    if (!has_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME)) {
+        device_chain.unlink<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
+    }
+#ifdef __ANDROID__
+    // lbppc (Android): the loader caps the instance at the platform's Vulkan version (1.1 on
+    // API 31), so core 1.2/1.3 device entry points can be missing even though the driver is
+    // newer. Enable the promoted extensions where the driver has them; after device creation
+    // the missing core entry points are filled from these aliases (see below).
+    add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    add_extension(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME);
+    add_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+    add_extension(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    add_extension(VK_EXT_PRIVATE_DATA_EXTENSION_NAME);
+#endif
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess && enabled_extensions.size() > renderer_extension_count) {
@@ -866,21 +958,60 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
-    // lbppc (#114): Intel's Windows driver only; the other drivers keep their own entry points.
-    if (BbIntelPipelines::Install(
-            driver_id == vk::DriverId::eIntelProprietaryWindows,
-            [](BbIntelPipelines::Aux kind) {
-                using Shader::Backend::SPIRV::AuxShaderType;
-                return Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                    kind == BbIntelPipelines::Aux::RectTcs   ? AuxShaderType::RectListTCS
-                    : kind == BbIntelPipelines::Aux::QuadTcs ? AuxShaderType::QuadListTCS
-                                                             : AuxShaderType::PassthroughTES,
-                    Shader::HwFragmentRuntimeInfo{});
-            },
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule,
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines)) {
-        std::printf("GPU: pipeline builds checked for Intel's driver (LBPPC_INTEL_PIPELINES=0: off)\n");
+#ifdef __ANDROID__
+    // lbppc (Android): fill the core 1.2/1.3 device entry points the old Android loader does
+    // not dispatch with their promoted-extension aliases (enabled above when available).
+    {
+        auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+        // Vulkan 1.2
+        if (!d.vkGetSemaphoreCounterValue) d.vkGetSemaphoreCounterValue = d.vkGetSemaphoreCounterValueKHR;
+        if (!d.vkWaitSemaphores) d.vkWaitSemaphores = d.vkWaitSemaphoresKHR;
+        if (!d.vkSignalSemaphore) d.vkSignalSemaphore = d.vkSignalSemaphoreKHR;
+        if (!d.vkGetBufferDeviceAddress) d.vkGetBufferDeviceAddress = d.vkGetBufferDeviceAddressKHR;
+        if (!d.vkGetBufferOpaqueCaptureAddress) d.vkGetBufferOpaqueCaptureAddress = d.vkGetBufferOpaqueCaptureAddressKHR;
+        if (!d.vkGetDeviceMemoryOpaqueCaptureAddress) d.vkGetDeviceMemoryOpaqueCaptureAddress = d.vkGetDeviceMemoryOpaqueCaptureAddressKHR;
+        if (!d.vkCmdDrawIndirectCount) d.vkCmdDrawIndirectCount = d.vkCmdDrawIndirectCountKHR;
+        if (!d.vkCmdDrawIndexedIndirectCount) d.vkCmdDrawIndexedIndirectCount = d.vkCmdDrawIndexedIndirectCountKHR;
+        if (!d.vkCreateRenderPass2) d.vkCreateRenderPass2 = d.vkCreateRenderPass2KHR;
+        if (!d.vkCmdBeginRenderPass2) d.vkCmdBeginRenderPass2 = d.vkCmdBeginRenderPass2KHR;
+        if (!d.vkCmdNextSubpass2) d.vkCmdNextSubpass2 = d.vkCmdNextSubpass2KHR;
+        if (!d.vkCmdEndRenderPass2) d.vkCmdEndRenderPass2 = d.vkCmdEndRenderPass2KHR;
+        if (!d.vkResetQueryPool) d.vkResetQueryPool = d.vkResetQueryPoolEXT;
+        // Vulkan 1.3
+        if (!d.vkCmdBeginRendering) d.vkCmdBeginRendering = d.vkCmdBeginRenderingKHR;
+        if (!d.vkCmdEndRendering) d.vkCmdEndRendering = d.vkCmdEndRenderingKHR;
+        if (!d.vkCmdPipelineBarrier2) d.vkCmdPipelineBarrier2 = d.vkCmdPipelineBarrier2KHR;
+        if (!d.vkCmdWriteTimestamp2) d.vkCmdWriteTimestamp2 = d.vkCmdWriteTimestamp2KHR;
+        if (!d.vkQueueSubmit2) d.vkQueueSubmit2 = d.vkQueueSubmit2KHR;
+        if (!d.vkCmdSetEvent2) d.vkCmdSetEvent2 = d.vkCmdSetEvent2KHR;
+        if (!d.vkCmdResetEvent2) d.vkCmdResetEvent2 = d.vkCmdResetEvent2KHR;
+        if (!d.vkCmdWaitEvents2) d.vkCmdWaitEvents2 = d.vkCmdWaitEvents2KHR;
+        if (!d.vkCmdCopyBuffer2) d.vkCmdCopyBuffer2 = d.vkCmdCopyBuffer2KHR;
+        if (!d.vkCmdCopyImage2) d.vkCmdCopyImage2 = d.vkCmdCopyImage2KHR;
+        if (!d.vkCmdCopyBufferToImage2) d.vkCmdCopyBufferToImage2 = d.vkCmdCopyBufferToImage2KHR;
+        if (!d.vkCmdCopyImageToBuffer2) d.vkCmdCopyImageToBuffer2 = d.vkCmdCopyImageToBuffer2KHR;
+        if (!d.vkCmdBlitImage2) d.vkCmdBlitImage2 = d.vkCmdBlitImage2KHR;
+        if (!d.vkCmdResolveImage2) d.vkCmdResolveImage2 = d.vkCmdResolveImage2KHR;
+        if (!d.vkGetDeviceBufferMemoryRequirements) d.vkGetDeviceBufferMemoryRequirements = d.vkGetDeviceBufferMemoryRequirementsKHR;
+        if (!d.vkGetDeviceImageMemoryRequirements) d.vkGetDeviceImageMemoryRequirements = d.vkGetDeviceImageMemoryRequirementsKHR;
+        if (!d.vkGetDeviceImageSparseMemoryRequirements) d.vkGetDeviceImageSparseMemoryRequirements = d.vkGetDeviceImageSparseMemoryRequirementsKHR;
+        if (!d.vkCreatePrivateDataSlot) d.vkCreatePrivateDataSlot = d.vkCreatePrivateDataSlotEXT;
+        if (!d.vkDestroyPrivateDataSlot) d.vkDestroyPrivateDataSlot = d.vkDestroyPrivateDataSlotEXT;
+        if (!d.vkSetPrivateData) d.vkSetPrivateData = d.vkSetPrivateDataEXT;
+        if (!d.vkGetPrivateData) d.vkGetPrivateData = d.vkGetPrivateDataEXT;
+        // What could not be filled has no alias: stop here with a clear message instead of
+        // jumping to a null entry point later.
+        if (!d.vkGetSemaphoreCounterValue || !d.vkWaitSemaphores || !d.vkSignalSemaphore ||
+            !d.vkGetBufferDeviceAddress || !d.vkCmdBeginRendering || !d.vkCmdEndRendering ||
+            !d.vkQueueSubmit2 || !d.vkCmdPipelineBarrier2) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "The Vulkan driver does not implement Vulkan 1.2/1.3 (timeline "
+                         "semaphores, dynamic rendering, synchronization2); the game cannot "
+                         "render on it");
+            return false;
+        }
     }
+#endif
     LowLatency::Init(*this);
     if (Dlss* dlss = Dlss::Get()) {
         dlss->Initialize(*instance, physical_device, *device);
@@ -1073,6 +1204,14 @@ void Instance::CollectToolingInfo() const {
         // Intel: Causes crash on start.
         return;
     }
+#ifdef __ANDROID__
+    // lbppc (Android): the loader can cap the instance below Vulkan 1.3 even when the driver is
+    // newer, and vkGetPhysicalDeviceToolProperties is dispatched through the loader. Tooling
+    // info is optional (gfxstream exposes no tools), so skip it instead of calling null.
+    if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceToolProperties) {
+        return;
+    }
+#endif
     const auto [tools_result, tools] = physical_device.getToolProperties();
     if (tools_result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan, "Could not get Vulkan tool properties: {}",

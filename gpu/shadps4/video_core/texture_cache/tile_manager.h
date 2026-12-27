@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <boost/container_hash/hash.hpp>
@@ -12,6 +13,7 @@
 #include "video_core/buffer_cache/buffer.h"
 
 namespace Vulkan {
+class DescriptorHeap;
 struct Runtime;
 }
 
@@ -64,6 +66,8 @@ private:
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
     StreamBuffer& stream_buffer;
+    bool uses_push_descriptors{};
+    std::unique_ptr<Vulkan::DescriptorHeap> descriptor_heap;
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipelineLayout pl_layout;
     std::unordered_map<TilingKey, vk::UniquePipeline, TilingKey::Hash> tiling_pipelines;

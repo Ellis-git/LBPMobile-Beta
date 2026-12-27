@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <tuple>
 
@@ -209,27 +208,7 @@ bool Transport::RecvSignaling(size_t channel, std::vector<u8>* data, Endpoint* f
     return true;
 }
 
-// lbppc: this game's own port on loopback, where LBP3's self-wake goes: never a peer.
-static bool IsOwnLoopback(const Endpoint& e, u16 bound_port) {
-    if (e.Family() != AF_INET || e.Port() != bound_port) {
-        return false;
-    }
-    const auto* in = reinterpret_cast<const sockaddr_in*>(e.Sockaddr());
-    return (ntohl(in->sin_addr.s_addr) >> 24) == 127;
-}
-
 void Transport::ThreadMain() {
-    // lbppc: LBPPC_TEST_RELAY_ONLY=1 (the co-op rig) drops every packet that doesn't come through
-    // the relay server, as a router blocking the peer would, so this game takes the relay after 4 s.
-    static const bool relay_only_for_testing = [] {
-        const char* v = std::getenv("LBPPC_TEST_RELAY_ONLY");
-        const bool on = v && v[0] == '1';
-        if (on) {
-            std::printf("Online: LBPPC_TEST_RELAY_ONLY: direct packets from peers are dropped\n");
-            std::fflush(stdout);
-        }
-        return on;
-    }();
     while (!stop_.load()) {
         std::optional<Clock::time_point> deadline;
         {
@@ -256,13 +235,8 @@ void Transport::ThreadMain() {
             if (r.error != Error::Ok) {
                 break;
             }
-            const Endpoint source =
-                Endpoint::FromSockaddr(reinterpret_cast<sockaddr*>(&from), from_len);
-            if (relay_only_for_testing && !(relay_server_ && source == *relay_server_) &&
-                !IsOwnLoopback(source, bound_port_)) {
-                continue;
-            }
-            HandlePacket({receive_buffer_.data(), static_cast<size_t>(r.value)}, source, now);
+            HandlePacket({receive_buffer_.data(), static_cast<size_t>(r.value)},
+                         Endpoint::FromSockaddr(reinterpret_cast<sockaddr*>(&from), from_len), now);
         }
         RunTimers(now);
         ReportTraffic(now);
@@ -289,10 +263,11 @@ Transport::PeerTraffic* Transport::TrafficFor(const Endpoint& peer) {
     if (peer.Family() != AF_INET) {
         return nullptr;
     }
-    if (traffic_.size() >= 64 && !traffic_.contains(peer)) {
+    const auto* in = reinterpret_cast<const sockaddr_in*>(peer.Sockaddr());
+    if (traffic_.size() >= 64 && !traffic_.contains(in->sin_addr.s_addr)) {
         return nullptr; // bounded
     }
-    return &traffic_[peer];
+    return &traffic_[in->sin_addr.s_addr];
 }
 
 // lbppc: one line per peer whose numbers moved in the last 10 s (totals since the start), and one
@@ -314,27 +289,24 @@ void Transport::ReportTraffic(Clock::time_point now) {
         u64 sent = 0, received = 0, to_game = 0;
         bool quiet = false;
     };
-    static std::map<Endpoint, Last> last; // the transport thread only
-    for (const auto& [peer, t] : traffic_) {
-        Last& l = last[peer];
-        // by address and port: peers and the server can share an address (one router, the co-op rig)
-        const auto* in = reinterpret_cast<const sockaddr_in*>(peer.Sockaddr());
-        const u8* b = reinterpret_cast<const u8*>(&in->sin_addr.s_addr);
-        const unsigned port = peer.Port();
+    static std::map<u32, Last> last; // the transport thread only
+    for (const auto& [addr, t] : traffic_) {
+        Last& l = last[addr];
+        const u8* b = reinterpret_cast<const u8*>(&addr);
         if (l.sent == t.sent && l.received == t.received && l.to_game == t.to_game) {
             if (!l.quiet) { // said once, until it moves again
                 l.quiet = true;
-                std::printf("Online: peer %u.%u.%u.%u:%u: nothing sent or received in 10 s\n", b[0],
-                            b[1], b[2], b[3], port);
+                std::printf("Online: peer %u.%u.%u.%u: nothing sent or received in 10 s\n", b[0],
+                            b[1], b[2], b[3]);
             }
             continue;
         }
         l.quiet = false;
         const bool sent_moved = l.sent != t.sent, received_moved = l.received != t.received;
-        std::printf("Online: peer %u.%u.%u.%u:%u: sent %llu (%llu bytes, %llu relayed, %llu failed, "
+        std::printf("Online: peer %u.%u.%u.%u: sent %llu (%llu bytes, %llu relayed, %llu failed, "
                     "largest %zu), received %llu (%llu bytes, %llu relayed, largest %zu), queued for "
                     "the game %llu, dropped %llu (queue full) %llu (other peer) %llu (no port)%s%s\n",
-                    b[0], b[1], b[2], b[3], port, (unsigned long long)t.sent,
+                    b[0], b[1], b[2], b[3], (unsigned long long)t.sent,
                     (unsigned long long)t.sent_bytes, (unsigned long long)t.sent_relayed,
                     (unsigned long long)t.send_errors, t.largest_sent,
                     (unsigned long long)t.received, (unsigned long long)t.received_bytes,
@@ -394,9 +366,7 @@ Error Transport::SendPacket(std::span<const u8> packet, const Endpoint& to) {
     }
     if (relay_server_ && to.Family() == AF_INET) {
         const auto* in = reinterpret_cast<const sockaddr_in*>(to.Sockaddr());
-        // lbppc: never frame what goes to the relay server itself (its STUN pings): the server can share
-        // a relayed peer's address (one router, the co-op rig) and would drop them.
-        if (relayed_peers_.contains(in->sin_addr.s_addr) && !(to == *relay_server_)) {
+        if (relayed_peers_.contains(in->sin_addr.s_addr)) {
             std::vector<u8> framed(kRelayHeaderSize + packet.size());
             std::memcpy(framed.data(), kRelayMagic, 4);
             framed[4] = kRelaySend;
@@ -468,9 +438,9 @@ void Transport::HandlePacket(std::span<const u8> packet, const Endpoint& from,
                 // lbppc: this side only learns from the packet that the peer chose the relay.
                 traffic->relay_noted = true;
                 const u8* b = reinterpret_cast<const u8*>(&source.sin_addr.s_addr);
-                std::printf("Online: peer %u.%u.%u.%u:%u: its packets come through the relay; ours "
-                            "to it go the same way from now on\n",
-                            b[0], b[1], b[2], b[3], (unsigned)ntohs(source.sin_port));
+                std::printf("Online: peer %u.%u.%u.%u: its packets come through the relay; ours to "
+                            "it go the same way from now on\n",
+                            b[0], b[1], b[2], b[3]);
                 std::fflush(stdout);
             }
         }

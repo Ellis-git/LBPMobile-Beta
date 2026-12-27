@@ -1,6 +1,9 @@
 /* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
 #define _CRT_RAND_S
 #include "runtime.h"
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+#include "cpu/bbcpu.h"
+#endif
 #include "gpu/bbgpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +47,7 @@ static ABI void *guest_tls_get_addr(const uint64_t *index) {
     }
     unsigned char **block=&tls_blocks[index[0]];
     if (!*block) {
-        *block=calloc(1,tls_modules[index[0]].memsz);
+        *block=runtime_low_calloc(1,tls_modules[index[0]].memsz);
         if (!*block) { fputs("Cannot allocate module TLS\n",stderr); exit(1); }
         memcpy(*block,tls_modules[index[0]].data,tls_modules[index[0]].filesz);
     }
@@ -94,7 +97,7 @@ static int register_handler(ExitHandler value) {
     pthread_mutex_lock(&handler_lock);
     if (handler_count == handler_capacity) {
         size_t capacity = handler_capacity ? handler_capacity * 2 : 64;
-        ExitHandler *next = capacity > 1024 * 1024 ? NULL : realloc(handlers, capacity * sizeof(*handlers));
+        ExitHandler *next = capacity > 1024 * 1024 ? NULL : runtime_low_realloc(handlers, capacity * sizeof(*handlers));
         if (!next) { pthread_mutex_unlock(&handler_lock); return -1; }
         handlers = next; handler_capacity = capacity;
     }
@@ -122,8 +125,22 @@ void runtime_finalize(void *dso) {
         if (!i) { pthread_mutex_unlock(&handler_lock); return; }
         ExitHandler handler = handlers[i-1]; handlers[i-1].active = 0;
         pthread_mutex_unlock(&handler_lock);
-        if (handler.with_arg) handler.callback.with_arg(handler.argument);
-        else handler.callback.plain();
+        if (handler.with_arg) {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+            if (bbcpu_is_guest((uintptr_t)handler.callback.with_arg)) {
+                const uint64_t args[1] = {(uint64_t)(uintptr_t)handler.argument};
+                (void)bbcpu_call((uintptr_t)handler.callback.with_arg, 1, args);
+            } else
+#endif
+                handler.callback.with_arg(handler.argument);
+        } else {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+            if (bbcpu_is_guest((uintptr_t)handler.callback.plain))
+                (void)bbcpu_call((uintptr_t)handler.callback.plain, 0, NULL);
+            else
+#endif
+                handler.callback.plain();
+        }
     }
 }
 static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }

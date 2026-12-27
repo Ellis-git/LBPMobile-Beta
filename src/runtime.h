@@ -89,6 +89,30 @@ void runtime_thread_keys_cleanup(void);
 /* Guest-visible errno values are FreeBSD's. */
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
+/* The guest packs host pointers into 40 bits, so the host objects it holds pointers to must
+ * be under 1 TiB. Windows and glibc put them there with the default heap (mallopt in
+ * probe.c); Android's bionic cannot be told to, so runtime_low_arena() gives those objects
+ * mappings between 4 GiB and 30 GiB (runtime_lowalloc.c). Elsewhere these five are the
+ * plain allocator, and the call sites are the same everywhere. */
+void runtime_low_arena(void);
+void *runtime_low_malloc(size_t size);
+void *runtime_low_calloc(size_t count, size_t size);
+void *runtime_low_realloc(void *ptr, size_t size);
+void runtime_low_free(void *ptr);
+#ifdef __ANDROID__
+void *runtime_low_aligned_alloc(size_t alignment, size_t size);
+#endif
+#if defined(__ANDROID__) || defined(__APPLE__)
+/* Reads lbppc.env and lbppc.args from the app's storage (runtime_android_args.c);
+ * probe.c's main calls it first. stdout/stderr go to logcat on Android, to
+ * user/game.log on iOS - neither process has a console. */
+void android_args_bootstrap(int *argc, char ***argv);
+#endif
+#ifdef __APPLE__
+/* The directory lbppc.env, lbppc.args, lbppc.ini and user/ live in: Documents in the
+ * iOS sandbox, the counterpart of Android's /data/data/<pkg>/files (runtime_android_args.c). */
+const char *lbppc_base_dir(void);
+#endif
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
@@ -117,10 +141,6 @@ void runtime_lbp3_place(char *details, size_t details_size, char *state, size_t 
 /* LittleBigPlanet 3 PC's Discord status from the game (runtime_discord.c, merge X2). */
 void runtime_discord_start(void);
 int runtime_lbp3_report_context(char *out, size_t size);
-/* One line for the fault report: the 60 fps pass phase (extra / real frame / logic); empty when not installed. */
-int runtime_lbp3_fault_context(char *out, size_t size);
-/* Fault report: game blocks freed lately (FREERING) that contain addr, with their guest callers; 0 = none, -1 = the ring is off. */
-int runtime_lbp3_free_lookup(uint64_t addr, char *out, size_t size);
 const char *runtime_thread_name(void);
 /* LBP3_60FPS_PROBE: which memory the extra frame writes and who writes it (runtime_lbp3_probe.c). */
 void lbp3_probe_init(unsigned char *image, uint64_t size);

@@ -16,6 +16,9 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -340,11 +343,41 @@ static int pool(void) {
     backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
     return backing_base ? 0 : -1;
 }
+#elif defined(__APPLE__)
+/* iOS has no memfd_create/fallocate: a sparse anonymous temp file in the app's sandbox
+   plays the same role (one backing store so guest mappings alias backing_base+phys). */
+static int pool(void) {
+    if (pool_fd>=0) return 0;
+    FILE *f = tmpfile();
+    if (!f) return -1;
+    pool_fd = fileno(f);
+    if (pool_fd<0 || ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) return -1;
+    void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
+    if (view==MAP_FAILED) return -1;
+    backing_base=view;
+    return 0;
+}
+void runtime_memory_reserve(void) {}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    void *mapped = !reserved
+        ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
+        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+    return mapped==MAP_FAILED ? -1 : 0;
+}
+static int host_unmap(uintptr_t address, uint64_t size) { return munmap((void *)address,size); }
+static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
+static void host_discard(uint64_t phys, uint64_t size) {
+    memset(backing_base+phys,0,(size_t)size);
+}
 #else
+/* Provide memfd_create since NDK libc++ may not declare it. */
+long memfd_create(const char *name, unsigned int flags) {
+    return (long)syscall(SYS_memfd_create, name, flags);
+}
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
 static int pool(void) {
     if (pool_fd>=0) return 0;
-    pool_fd=memfd_create("bb-guest-memory", MFD_CLOEXEC);
+    pool_fd=(int)memfd_create("bb-guest-memory", MFD_CLOEXEC);
     if (pool_fd<0 || ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) return -1;
     void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
     if (view==MAP_FAILED) return -1;
@@ -789,7 +822,19 @@ void *runtime_low_map(size_t size, int prot) {
 #else
     void *p=MAP_FAILED;
     while (low_next+size<=USER_MIN) {
+#ifdef MAP_FIXED_NOREPLACE
         p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+#else
+        /* Darwin has no MAP_FIXED_NOREPLACE; probe with PROT_NONE first to avoid clobbering. */
+        p=mmap((void *)low_next,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if (p==(void *)low_next) {
+            p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
+            if (p==MAP_FAILED) { munmap((void *)low_next,size); p=MAP_FAILED; }
+        } else {
+            if (p!=MAP_FAILED) munmap(p,size);
+            p=MAP_FAILED;
+        }
+#endif
         low_next+=size+PAGE; /* unmapped gap catches overruns */
         if (p!=MAP_FAILED) break;
     }

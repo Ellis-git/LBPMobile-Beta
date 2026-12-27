@@ -1,11 +1,11 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+﻿// SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
-#include <format>
+#include <fmt/format.h>
 #include <mutex>
 
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -69,9 +69,9 @@ std::string Describe(const Target& t) {
     if (!t.address) {
         return "-";
     }
-    std::string out = std::format("{:#x} {} {}x{}", t.address, vk::to_string(t.format), t.width, t.height);
+    std::string out = fmt::format("{:#x} {} {}x{}", t.address, vk::to_string(t.format), t.width, t.height);
     if (t.depth > 1 || t.layers > 1 || t.type != 9u /* Color2D */) {
-        out += std::format(" (depth {}, layers {}, type {})", t.depth, t.layers, t.type);
+        out += fmt::format(" (depth {}, layers {}, type {})", t.depth, t.layers, t.type);
     }
     return out;
 }
@@ -119,7 +119,7 @@ void Write(VAddr presented) {
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
     static u32 sequence = 0;
-    const std::string path = (dir / std::format("frame_{}_{}.txt", stamp, ++sequence)).string();
+    const std::string path = (dir / fmt::format("frame_{}_{}.txt", stamp, ++sequence)).string();
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) {
         std::printf("Frame capture: cannot write %s\n", path.c_str());
@@ -160,7 +160,7 @@ void Write(VAddr presented) {
     }
     std::fclose(f);
     std::printf("Frame capture: %zu passes written to %s\n", entries.size(), path.c_str());
-    SetResult(std::format("Frame captured ({} passes): {}", entries.size(), path));
+    SetResult(fmt::format("Frame captured ({} passes): {}", entries.size(), path));
 }
 
 } // namespace
@@ -313,7 +313,7 @@ void FrameCapture::BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_
         if (entries.size() > 1500) {
             entries.erase(entries.begin(), entries.begin() + (entries.size() - 1500));
         }
-        entries.push_back({.compute = true, .note = std::format("---- frame boundary (display pass), flip {} ----", flips.load(std::memory_order_relaxed))});
+        entries.push_back({.compute = true, .note = fmt::format("---- frame boundary (display pass), flip {} ----", flips.load(std::memory_order_relaxed))});
         frame_draw_lines = 0;
         pass_open = false;
     } else if (display && new_pass) {
@@ -366,11 +366,11 @@ void FrameCapture::Draw(u64 vs_hash, u64 ps_hash, u32 num_indices, u32 num_insta
     // textures it samples, with the view format/swizzle its T# asked for (sRGB vs UNORM views).
     if (F83() && frame_draw_lines < 6000) {
         ++frame_draw_lines;
-        std::string line = std::format("  draw {} vs {:016x} ps {:016x} idx {} inst {}", e.draws,
+        std::string line = fmt::format("  draw {} vs {:016x} ps {:016x} idx {} inst {}", e.draws,
                                        vs_hash, ps_hash, num_indices, num_instances);
         for (size_t i = 0; i < pending_sampled.size(); ++i) {
             const auto& [t, storage] = pending_sampled[i];
-            line += std::format(" | {}{}{}", storage ? "w " : "", Describe(t),
+            line += fmt::format(" | {}{}{}", storage ? "w " : "", Describe(t),
                                 i < pending_views.size() ? pending_views[i] : std::string{});
         }
         e.draw_lines.push_back(std::move(line));
@@ -393,7 +393,7 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
         ++entries.back().draws;
     } else {
         entries.push_back({.compute = true, .draws = 1, .shaders = {cs_hash}});
-        entries.back().note = std::format("groups {}x{}x{}", x, y, z);
+        entries.back().note = fmt::format("groups {}x{}x{}", x, y, z);
     }
     AddSampled(entries.back());
     AddBuffers(entries.back());
@@ -403,14 +403,14 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
 void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size) {
     // lbp3: a null source (ring or flat user data without backing) crashed the capture.
     const u64 bytes = data ? std::min<u64>(size, 1024) & ~u64(3) : 0;
-    std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
+    std::string out = fmt::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
                                   slot, address, size);
     const auto* words = static_cast<const float*>(data);
     for (u64 i = 0; i < bytes / 4; ++i) {
         if (i % 8 == 0) {
-            out += std::format("\n    [{:3}]", i);
+            out += fmt::format("\n    [{:3}]", i);
         }
-        out += std::format(" {:12.6g}", words[i]);
+        out += fmt::format(" {:12.6g}", words[i]);
     }
     pending_buffers.push_back(std::move(out));
 }
@@ -438,7 +438,7 @@ void FrameCapture::SampledView(u32 view_format, u32 swizzle) {
     static constexpr char names[] = "i01rgba"; // vk::ComponentSwizzle eIdentity..eA
     std::string text;
     if (static_cast<vk::Format>(view_format) != pending_sampled.back().first.format) {
-        text += std::format(" view {}", vk::to_string(static_cast<vk::Format>(view_format)));
+        text += fmt::format(" view {}", vk::to_string(static_cast<vk::Format>(view_format)));
     }
     if (swizzle != 0) {
         text += " swz ";
@@ -457,3 +457,4 @@ void FrameCapture::Note(const char* text) {
 }
 
 } // namespace Vulkan
+

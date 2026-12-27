@@ -5,7 +5,6 @@
 
 #include <memory>
 #include <mutex>
-#include <string>
 #include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -29,12 +28,6 @@ public:
 
     /// Recreates the swapchain with a given size and current surface.
     void Recreate(u32 width, u32 height);
-
-    /// lbppc (#114): the window had no pixels (minimized) when the swapchain was to be made again, and still has none:
-    /// nothing is presented until it has. False at once (no call) in every other case.
-    bool IsPaused() const {
-        return paused && !SurfaceHasSize();
-    }
 
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
@@ -108,12 +101,6 @@ public:
                present_mode == vk::PresentModeKHR::eFifoRelaxed;
     }
 
-    /// lbppc: the menu's V-Sync changed the present mode wanted (BbSettings::PresentMode()) since the swapchain was
-    /// made: the presenter recreates it (UpdatePresentMode) before its next image.
-    bool PresentModeChanged() const;
-    /// Picks the present mode again and recreates the swapchain at its size. The caller holds Scheduler::submit_mutex.
-    void UpdatePresentMode();
-
 private:
     /// Selects the best available swapchain image format
     void FindPresentFormat();
@@ -122,10 +109,7 @@ private:
     void FindPresentMode();
 
     /// Sets the surface properties according to device capabilities
-    void SetSurfaceProperties();
-
-    /// Whether the window has pixels now (the surface's extent; the client area without a Vulkan swapchain).
-    bool SurfaceHasSize() const;
+    bool SetSurfaceProperties();
 
     /// lbppc: a swapchain the driver accepts after it refused `info` (more conservative ones in turn)
     vk::SwapchainKHR CreateFallback(vk::SwapchainCreateInfoKHR info, vk::Result first);
@@ -144,6 +128,9 @@ private:
     /// Performs creation of image views and framebuffers from the swapchain images
     void SetupImages();
 
+    /// Rebuilds the Android Vulkan surface after SDL replaces the native window surface.
+    bool RecreateSurface();
+
     /// Creates the image acquired and present ready semaphores
     void RefreshSemaphores();
 
@@ -155,7 +142,6 @@ private:
     vk::SurfaceFormatKHR surface_format;
     vk::Format view_format;
     vk::PresentModeKHR present_mode;
-    std::string requested_present_mode; ///< lbppc: BbSettings::PresentMode() when present_mode was picked
     vk::Extent2D extent;
     vk::SurfaceTransformFlagBitsKHR transform;
     vk::CompositeAlphaFlagBitsKHR composite_alpha;
@@ -169,7 +155,7 @@ private:
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
-    bool paused = false; // IsPaused
+    bool surface_lost = false;
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output
     std::unique_ptr<HostPresent> host_present; // set once presenting without a Vulkan swapchain

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+﻿// SPDX-License-Identifier: GPL-2.0-or-later
 // lbppc gas (T3, "gas drawn in front of Sackboy / the front layer", docs/merge/G1-NOTES.md "Gas in front of
 // Sackboy"). LBP3 draws its gas clouds (DrawGasClouds: the front and back face passes ps 680522e4 / 6931948a with a
 // depth test, then the 960x540 march ps f790 that fades by (sampled depth - fragment z)) against the depth of its
@@ -21,7 +21,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <format>
+#include <fmt/format.h>
 #include <vector>
 
 #include "video_core/host_shaders/fs_tri_vert.h"
@@ -118,9 +118,19 @@ u64 StageHash(const GraphicsPipeline* pipeline, Shader::SwStage stage) {
     const auto* info = pipeline->GetStages()[u32(stage)];
     return info ? info->pgm_hash : 0;
 }
+bool GasRenderingOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("LBPPC_DISABLE_GAS");
+        const bool enabled = !(env && env[0] == '1');
+        if (!enabled) std::printf("Gas clouds: rendering disabled (LBPPC_DISABLE_GAS=1)\n");
+        return enabled;
+    }();
+    return on;
+}
 } // namespace
 
 bool Rasterizer::GasSceneDepthOn() {
+    if (!GasRenderingOn()) return false;
     static const bool on = [] {
         const char* env = std::getenv("LBPPC_GAS_SCENE_DEPTH");
         const bool value = !(env && env[0] == '0');
@@ -130,6 +140,13 @@ bool Rasterizer::GasSceneDepthOn() {
         return value;
     }();
     return on;
+}
+
+bool Rasterizer::SkipGasDraw(const GraphicsPipeline* pipeline) {
+    if (GasRenderingOn()) return false;
+    const u64 ps_hash = StageHash(pipeline, Shader::SwStage::Fragment);
+    return ps_hash == kGasFrontPs || ps_hash == kGasBackPs ||
+           ps_hash == kGasMarchPs || ps_hash == kGasCompositePs;
 }
 
 void Rasterizer::GasDepthBeforeDraw(const GraphicsPipeline* pipeline, bool depth_write) {
@@ -284,7 +301,7 @@ void Rasterizer::GasDumpBeforeDraw(const GraphicsPipeline* pipeline) {
         });
         if (!best) return;
         auto& image = texture_cache.GetImage(best);
-        runtime.DumpImage(&image, std::format("{}/gas_{}_{}_{:x}_{}x{}.raw", dir && *dir ? dir : "out/dump", samples,
+        runtime.DumpImage(&image, fmt::format("{}/gas_{}_{}_{:x}_{}x{}.raw", dir && *dir ? dir : "out/dump", samples,
                                               tag, addr, image.info.size.width, image.info.size.height));
         std::printf("Gas dump: frame %llu sample %u %s %#llx %ux%u\n", (unsigned long long)gas_frame, samples, tag,
                     (unsigned long long)addr, image.info.size.width, image.info.size.height);
@@ -303,3 +320,4 @@ void Rasterizer::GasDumpBeforeDraw(const GraphicsPipeline* pipeline) {
 }
 
 } // namespace Vulkan
+

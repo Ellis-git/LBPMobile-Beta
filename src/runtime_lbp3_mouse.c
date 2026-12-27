@@ -23,7 +23,7 @@
 #include "runtime.h"
 #include "gpu/lbp3gpu.h"
 #include <math.h>
-#include <xmmintrin.h>
+#include "arch_compat.h" /* __m128/_mm_*: x86 headers on x86, portable on arm64 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

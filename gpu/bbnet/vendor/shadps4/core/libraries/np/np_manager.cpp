@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -20,6 +21,7 @@
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/np/np_manager.h"
+#include "runtime_guestcall.hpp"
 #include "core/libraries/np/np_request_table.h"
 #include "core/tls.h"
 #include "core/user_manager.h"
@@ -121,10 +123,12 @@ static void LogFailedRequest(const char* call, s32 user_id, s32 result) {
     static std::map<std::pair<std::string, s32>, unsigned long> counts;
     const unsigned long n = ++counts[{call, result}];
     if (n <= 3 || n % 100 == 0) {
+        const bool signed_in =
+            g_shadnet_enabled && Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id);
+        std::printf("Online: %s for user %d answered 0x%08x (%lu times; signed in: %s)\n", call,
+                    user_id, static_cast<u32>(result), n, signed_in ? "yes" : "no");
         LOG_INFO(Lib_NpManager, "{} for user {} answered {:#x} ({} times; signed in: {})", call,
-                 user_id, static_cast<u32>(result), n,
-                 g_shadnet_enabled &&
-                     Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id));
+                 user_id, static_cast<u32>(result), n, signed_in);
     }
 }
 
@@ -854,9 +858,8 @@ static void DispatchPendingNpStateCallbacks() {
 
     for (auto& event : pending_events) {
         if (legacy_callback.func != nullptr) {
-            legacy_callback.func(event.user_id, event.state,
-                                 event.has_np_id ? &event.np_id : nullptr,
-                                 legacy_callback.userdata);
+            runtime_call_guest(legacy_callback.func, event.user_id, event.state,
+                               event.has_np_id ? &event.np_id : nullptr, legacy_callback.userdata);
         }
 
         for (const auto& entry : callbacks) {
@@ -865,18 +868,18 @@ static void DispatchPendingNpStateCallbacks() {
             }
 
             if (entry.func != nullptr) {
-                entry.func(event.user_id, event.state, entry.userdata);
+                runtime_call_guest(entry.func, event.user_id, event.state, entry.userdata);
             }
         }
 
         if (toolkit_callback.func != nullptr) {
-            toolkit_callback.func(event.user_id, event.state, toolkit_callback.userdata);
+            runtime_call_guest(toolkit_callback.func, event.user_id, event.state, toolkit_callback.userdata);
         }
     }
 
     // Reachability callback fires only on a change, after the state callbacks.
     for (const auto& [user_id, reach] : reachability_changes) {
-        reachability_callback.func(user_id, reach, reachability_callback.userdata);
+        runtime_call_guest(reachability_callback.func, user_id, reach, reachability_callback.userdata);
     }
 }
 

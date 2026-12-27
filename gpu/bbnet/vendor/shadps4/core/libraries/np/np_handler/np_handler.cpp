@@ -169,6 +169,8 @@ void NpHandler::Initialize() {
 
     if (!EmulatorSettings.IsShadNetEnabled()) {
         LOG_INFO(NpHandler, "shadNet disabled globally we are in offline mode");
+        std::printf("Online: shadNet disabled; notifying the game as signed out for offline play\n");
+        TellGameOffline();
         return;
     }
     if (LocalMode()) {

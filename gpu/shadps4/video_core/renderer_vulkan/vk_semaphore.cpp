@@ -355,7 +355,29 @@ void HangState(std::FILE* out) {
 }
 } // namespace GpuFault
 
+// A loader capped below Vulkan 1.2 (some Android loaders) leaves the timeline-semaphore entry
+// points null. Report it once and skip the wait instead of jumping to address zero.
+static bool TimelineEntryPointsMissing() {
+    static const bool missing = [] {
+        const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
+        const bool miss = dispatcher.vkGetSemaphoreCounterValue == nullptr ||
+                          dispatcher.vkWaitSemaphores == nullptr ||
+                          dispatcher.vkSignalSemaphore == nullptr;
+        if (miss) {
+            std::fprintf(stderr,
+                         "GPU: timeline semaphore functions are missing from the Vulkan loader; "
+                         "the instance was created below Vulkan 1.2\n");
+            std::fflush(stderr);
+        }
+        return miss;
+    }();
+    return missing;
+}
+
 void Semaphore::Refresh() {
+    if (TimelineEntryPointsMissing()) {
+        return;
+    }
     u64 this_tick{};
     u64 counter{};
     do {
@@ -382,6 +404,9 @@ void Semaphore::Wait(u64 tick) {
     // Update the GPU tick and try again
     Refresh();
     if (IsFree(tick)) {
+        return;
+    }
+    if (TimelineEntryPointsMissing()) {
         return;
     }
 

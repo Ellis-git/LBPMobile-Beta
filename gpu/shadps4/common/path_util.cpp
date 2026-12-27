@@ -84,7 +84,8 @@ static std::optional<std::filesystem::path> GetBundleParentDirectory() {
 }
 #endif
 
-static auto UserPaths = [] {
+static auto& UserPaths() {
+    static auto paths = [] {
     // lbp3: the port keeps GPU caches where LBP3_GPU_USER_DIR points.
     const char* port_dir = std::getenv("LBP3_GPU_USER_DIR");
     auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;
@@ -96,11 +97,13 @@ static auto UserPaths = [] {
             std::filesystem::path(getenv("HOME")) / "Library" / "Application Support" / "shadPS4";
 #elif defined(__linux__)
         const char* xdg_data_home = getenv("XDG_DATA_HOME");
+        const char* home_dir = getenv("HOME");
         if (xdg_data_home != nullptr && strlen(xdg_data_home) > 0) {
             user_dir = std::filesystem::path(xdg_data_home) / "shadPS4";
-        } else {
-            user_dir = std::filesystem::path(getenv("HOME")) / ".local" / "share" / "shadPS4";
+        } else if (home_dir != nullptr && strlen(home_dir) > 0) {
+            user_dir = std::filesystem::path(home_dir) / ".local" / "share" / "shadPS4";
         }
+        /* else: keep the portable folder (Android without HOME) */
 #elif _WIN32
         // lbp3: never shadPS4's %APPDATA% folder (an installed shadPS4 owns it); this runs
         // before main, so the portable folder is created here (run.py sets LBP3_GPU_USER_DIR).
@@ -111,7 +114,11 @@ static auto UserPaths = [] {
     std::unordered_map<PathType, fs::path> paths;
 
     const auto create_path = [&](PathType shad_path, const fs::path& new_path) {
-        std::filesystem::create_directory(new_path);
+        try {
+            std::filesystem::create_directory(new_path);
+        } catch (...) {
+            /* a read-only location must not kill the process during init */
+        }
         paths.insert_or_assign(shad_path, new_path);
     };
 
@@ -150,8 +157,10 @@ static auto UserPaths = [] {
         notice_file.close();
     }
 
+        return paths;
+    }();
     return paths;
-}();
+}
 
 bool ValidatePath(const fs::path& path) {
     if (path.empty()) {
@@ -180,7 +189,7 @@ std::string PathToUTF8String(const std::filesystem::path& path) {
 }
 
 const fs::path& GetUserPath(PathType shad_path) {
-    return UserPaths.at(shad_path);
+    return UserPaths().at(shad_path);
 }
 
 std::string GetUserPathString(PathType shad_path) {
@@ -194,7 +203,7 @@ void SetUserPath(PathType shad_path, const fs::path& new_path) {
         return;
     }
 
-    UserPaths.insert_or_assign(shad_path, new_path);
+    UserPaths().insert_or_assign(shad_path, new_path);
 }
 
 std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& game_id,

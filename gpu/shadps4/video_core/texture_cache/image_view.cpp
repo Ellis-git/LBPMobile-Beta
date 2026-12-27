@@ -95,6 +95,11 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
 #ifdef _WIN32
 extern "C" char __ImageBase;
 #define BB_MODULE_BASE (&__ImageBase)
+#elif defined(__APPLE__)
+extern "C" {
+extern char _mh_execute_header;
+}
+#define BB_MODULE_BASE (&_mh_execute_header)
 #else
 extern "C" char __ehdr_start;
 #define BB_MODULE_BASE (&__ehdr_start)

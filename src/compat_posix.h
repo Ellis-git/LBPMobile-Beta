@@ -11,7 +11,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#endif
+#if defined(__linux__)
 #include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -58,7 +63,13 @@ static inline void Sleep(DWORD ms) {
     struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000l};
     while (nanosleep(&t, &t) && errno == EINTR) {}
 }
+#if defined(__x86_64__) || defined(__i386__)
 #define YieldProcessor() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#define YieldProcessor() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define YieldProcessor() ((void)0)
+#endif
 
 /* Threads: started detached; the handle is only for CloseHandle, which does nothing. */
 typedef DWORD (*LPTHREAD_START_ROUTINE)(LPVOID);
@@ -90,8 +101,13 @@ static inline BOOL CloseHandle(HANDLE handle) { (void)handle; return TRUE; }
 #define PAGE_EXECUTE_READWRITE (PROT_READ | PROT_WRITE | PROT_EXEC)
 static inline void *VirtualAlloc(void *address, size_t size, DWORD type, DWORD protect) {
     (void)type;
+#ifdef MAP_FIXED_NOREPLACE
+#define BB_MAP_FIXED_NOREPLACE MAP_FIXED_NOREPLACE
+#else
+#define BB_MAP_FIXED_NOREPLACE 0
+#endif
     void *p = mmap(address, size, (int)protect,
-                   MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+                   MAP_PRIVATE | MAP_ANONYMOUS | (address ? BB_MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (p == MAP_FAILED) return NULL;
     /* A kernel before 4.17 takes MAP_FIXED_NOREPLACE as a hint: anywhere else is no good either. */
     if (address && p != address) { munmap(p, size); return NULL; }
@@ -107,7 +123,14 @@ static inline BOOL VirtualProtect(void *address, size_t size, DWORD protect, DWO
     return mprotect((void *)from, to - from, (int)protect) == 0;
 }
 static inline BOOL FlushInstructionCache(HANDLE process, const void *address, size_t size) {
-    (void)process; (void)address; (void)size; /* x86-64 keeps the instruction cache coherent */
+    (void)process;
+#if defined(__APPLE__)
+    sys_icache_invalidate((void *)(uintptr_t)address, size);
+#elif defined(__aarch64__) || defined(__arm__)
+    /* arm64 keeps separate instruction and data caches: code rewritten at runtime has to be
+       synced, or the fetch side keeps running the stale instructions. x86-64 needs no such call. */
+    __builtin___clear_cache((char *)(uintptr_t)address, (char *)(uintptr_t)address + size);
+#endif
     return TRUE;
 }
 static inline DWORD GetLastError(void) { return (DWORD)errno; }
@@ -116,10 +139,24 @@ static inline DWORD GetLastError(void) { return (DWORD)errno; }
 static inline HANDLE GetCurrentProcess(void) { return NULL; }
 static inline BOOL ReadProcessMemory(HANDLE process, const void *address, void *out, size_t size, SIZE_T *got) {
     (void)process;
+#if defined(__linux__)
     struct iovec local = {out, size}, remote = {(void *)address, size};
     const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
     if (got) *got = n > 0 ? (SIZE_T)n : 0;
     return n == (ssize_t)size;
+#else
+    /* Darwin has no process_vm_readv; check the mapped pages before reading. */
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t from = (uintptr_t)address & ~(page - 1);
+    const uintptr_t to = ((uintptr_t)address + size + page - 1) & ~(page - 1);
+    for (uintptr_t p = from; p < to; p += page) {
+        char vec;
+        if (mincore((void *)p, page, &vec) != 0) { if (got) *got = 0; return FALSE; }
+    }
+    memcpy(out, address, size);
+    if (got) *got = size;
+    return TRUE;
+#endif
 }
 
 /* Standard error (one write per line, as the Windows code means it). */
@@ -134,11 +171,16 @@ static inline BOOL WriteFile(HANDLE file, const void *data, DWORD size, DWORD *w
 
 /* LBPPC_PROCESS_AFFINITY (test): the cores of the calling thread here; threads started later inherit it. */
 static inline BOOL SetProcessAffinityMask(HANDLE process, DWORD_PTR mask) {
-    (void)process;
+    (void)process; (void)mask;
+#if defined(__linux__)
     cpu_set_t set;
     CPU_ZERO(&set);
     for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; ++i) if (mask >> i & 1) CPU_SET(i, &set);
     return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    /* iOS does not expose CPU affinity; the OS schedules threads across cores. */
+    return TRUE;
+#endif
 }
 #endif
 #endif

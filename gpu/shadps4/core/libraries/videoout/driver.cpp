@@ -22,7 +22,6 @@
 #include "bbport_overlay.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
-#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "common/debug.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
@@ -208,7 +207,9 @@ void VideoOutDriver::SwapThread(std::stop_token token) {
         {
             std::unique_lock lock{swap_mutex};
             swap_busy = false;
-            if (!swap_cv.wait(lock, token, [this] { return !swap_queue.empty(); })) {
+            Common::CondvarWait(swap_cv, lock, token,
+                                [this, token] { return !swap_queue.empty() || token.stop_requested(); });
+            if (token.stop_requested()) {
                 return;
             }
             work = std::move(swap_queue.front());
@@ -604,25 +605,12 @@ void VideoOutDriver::Flip(const Request& req) {
                 window_draws ? double(since_window(GpuUser) + since_window(GpuSys)) / window_draws
                              : 0.0;
             const double draws_per_frame = frames ? double(window_draws) / frames : 0.0;
-            // lbppc: the GPU's own busy time per drawn frame (timestamps, vk_gpu_profiler.h
-            // GpuFrameTime), beside the GPU thread's wait for it: a GPU-limited PC has the GPU
-            // busy near the frame time; a CPU-limited one has it well under.
-            char gpu_time[160] = "";
-            double gpu_mean_ms = 0, gpu_p99_ms = 0;
-            u32 gpu_frames = 0;
-            if (Vulkan::GpuFrameTime::TakeWindow(gpu_mean_ms, gpu_p99_ms, gpu_frames)) {
-                std::snprintf(gpu_time, sizeof(gpu_time),
-                              "; GPU busy %.2f ms/frame, p99 %.2f ms (%u frames), GPU thread "
-                              "waited for it %.2f ms/frame",
-                              gpu_mean_ms, gpu_p99_ms, gpu_frames,
-                              frames ? since_window(TickWait) / 1e6 / frames : 0.0);
-            }
             std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                         "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                         "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
                         "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies "
                         "%.1f%% (%.0f/frame), copy threads %.1f%%, GPU ticks %.1f%%; "
-                        "reduced-size draws %.0f/frame of %.0f in the scene%s\n",
+                        "reduced-size draws %.0f/frame of %.0f in the scene\n",
                         frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                         compile_ns / 1e6, static_cast<unsigned long long>(direct),
                         faults / window, static_cast<long long>(BbStats::hot_pages.load()),
@@ -634,8 +622,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         since_window(CopyThreadsWait) / (window * 1e7),
                         since_window(TickWait) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
-                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0,
-                        gpu_time);
+                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;
@@ -778,9 +765,6 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         t_lbp3_flip_kind = 0;
         t_lbp3_flip_target = 0.0;
         t_lbp3_flip_rate = -1;
-        if (auto* gpu_time = Vulkan::GpuFrameTime::Get()) {
-            gpu_time->FrameBoundary(); // a discarded frame's GPU work still ends at its flip
-        }
         FlipDone(port, index, flip_arg, is_eop);
     } else {
         SubmitFlipInternal(port, index, flip_arg, is_eop);
@@ -798,11 +782,6 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         ASSERT_MSG(buffer.group_index >= 0, "Trying to flip an unregistered buffer!");
         const auto& group = port->groups[buffer.group_index];
         frame = presenter->PrepareFrame(group, buffer.address_left);
-    }
-    // lbppc (BB_FRAME_STATS): a new frame for the GPU busy time ("Frame stats"), once per flip on the GPU
-    // thread, with or without camera motion; the game's submissions up to this flip are the frame's.
-    if (auto* gpu_time = Vulkan::GpuFrameTime::Get()) {
-        gpu_time->FrameBoundary();
     }
     // bbport: the game frame this flip shows, for the latency markers (vk_low_latency.h).
     if (frame) {
