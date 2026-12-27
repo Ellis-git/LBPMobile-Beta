@@ -2,7 +2,7 @@
 
 Unofficial iOS port of **LBPPC** — LittleBigPlanet 3 running natively on arm64
 devices (iOS 16+, iPhone and iPad). This repository is a fork of
-[emurphy04/LBPPC](https://github.com/emurphy04/LBPPC) carrying the iOS-only
+[emurphy04/LBPPC](https://github.com/emurphy04/LBPPC) carrying the iOS
 source tree.
 
 ## Status
@@ -16,7 +16,7 @@ source tree.
 
 ## Why there is no macOS or MacBook in this project
 
-**I'm too poor to buy one :I and running it as a virtual machine lags my PC.**
+**I'm too poor to buy one :I and running MACOS as a virtual machine lags my PC.**
 
 So the whole game is cross-built on Windows with an unofficial toolchain
 instead — LLVM clang targeting `arm64-apple-ios16.0`, the theos iPhoneOS SDK,
