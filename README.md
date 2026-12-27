@@ -66,8 +66,8 @@ Install the signed IPA with **AltStore, Sideloadly, or LiveContainer**.
 | Folder | What it is |
 |---|---|
 | `src/` | Core game/runtime source (C) with the platform compatibility layers |
-| `gpu/` | Graphics stack: Vulkan/DX translation, shader pipelines, FSR/DLSS bridges |
-| `launcher/` | Launcher UI — fonts, language files, touch assets, the globe logo |
+| `gpu/` | Graphics stack: Vulkan/DX translation, shader pipelines, |
+| `launcher/` | Launcher UI (QT&QML) — fonts, language files, touch assets, the globe logo |
 | `ios/` | The iOS cross-build: toolchain file, dependency builder, app builder, IPA packager |
 | `third_party/` | Vendored libraries (LibAtrac9 audio codec, stb image) |
 | `docs/` | Design notes, release and support documentation |
