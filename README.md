@@ -7,12 +7,3 @@ This is a **fork of [LBPPC](https://github.com/emurphy04/LBPPC)** repackaged as 
 
 ## Credits
 
-Thanks to the uncharted native port / arm64 architecture based work that this Android port builds on.
-
-## Status
-
-it's working but not smoothly
-
-## Build
-
-This repo contains the Android launcher + game source for LBPMobile. See the `android/` and `launcher/` directories for build instructions and dependencies.
