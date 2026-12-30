@@ -4,7 +4,6 @@
 
 LBPMobile is a mobile port of [LBPPC](https://github.com/emurphy04/LBPPC) (LittleBigPlanet PC port), repackaged for Android and iOS devices. It brings the same native LBP3 experience to mobile with a custom Qt launcher, touch controls, and mobile-first theming.
 
-> **Status:** it's working but not smoothly — expect rough edges, performance quirks, and occasional instability. This is a beta.
 
 ---
 
@@ -31,7 +30,7 @@ Without this community work, LBPMobile wouldn't exist.
 - **Custom Qt launcher** with grass-cyan themed buttons, glow effects, light/dark/system theme toggle
 - **Touch controls** for on-screen play
 - **Community servers** — creating, sharing, and playing levels together (the original servers are gone)
-- **Mobile-first UI** — launcher themed for phone screens, not a desktop port
+- **Mobile-first UI** — launcher themed for phone screens
 
 ## Package info
 
@@ -53,7 +52,6 @@ Grab the latest release from the [Releases](../../releases) page:
 |---|---|---|
 | `LBPPC-arm64-v8a.apk` | Android | arm64-v8a |
 | `LBPPC-x86_64.apk` | Android | x86_64 |
-| `LBPPCLauncher.apk` | Android (Qt launcher) | arm64-v8a / x86_64 |
 | `LBPPC.ipa` | iOS | arm64 |
 
 You need your own copy of LittleBigPlanet 3 v1.28 extracted to the game folder.
@@ -79,22 +77,6 @@ See [ios/README.md](ios/README.md) for the full cross-build and sideload instruc
 3. Extract your LBP3 game files to the app's Documents folder.
 
 ---
-
-## Build from source
-
-### Prerequisites
-
-**Android:**
-- Qt 6.8.3 SDK (desktop + Android kits)
-- Android NDK + SDK (via Qt Creator or command line)
-- CMake, Ninja, a C/C++ toolchain (MSVC on Windows, clang elsewhere)
-- Vulkan SDK (for shader compilation)
-
-**iOS (cross-compiled from Windows — no Mac needed):**
-- LLVM (`C:\Program Files\LLVM`)
-- iPhoneOS 16.5 SDK (Theos tree)
-- MSYS2, CMake, VulkanSDK
-- See [ios/README.md](ios/README.md) for exact paths
 
 ### Android build
 
@@ -147,27 +129,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ios\package.ps1
 | [`third_party/`](third_party/) | Vendored dependencies |
 | [`docs/`](docs/) | Documentation |
 
----
-
-## Theming / Appearance
-
-The Qt launcher supports:
-
-- **Light / Dark / System** theme toggle (follows device setting by default)
-- **Grass cyan** accent (`#2fe0b8`) with glow/aura on buttons (via `MultiEffect` shadow)
-- **Button colour presets** and **gradient** options in Appearance settings
-- **Ocean** blue-dark theme variant
-
-Settings are stored per-user in the launcher's config directory.
-
----
-
-## Troubleshooting
-
-- **App crashes on launch** — make sure the game folder (`/storage/emulated/0/Lbp3`) contains the extracted LBP3 v1.28 files.
-- **"Game files not found"** — re-check the folder path in launcher settings.
-- **Touch controls not responding** — ensure the game is in landscape; toggle the touch pad in Extras settings.
-- **iOS install fails** — re-sign the `.ipa` with your Apple ID (Sideloadly/AltStore); free certs last 7 days.
 
 ---
 
@@ -180,7 +141,3 @@ Issues and PRs welcome. The Android launcher lives in [`launcher/qt/`](launcher/
 ## License
 
 See [LICENSE](LICENSE) and [LICENSE-GPL-2.0](LICENSE-GPL-2.0). Game assets are not included — bring your own copy of LBP3.
-
----
-
-*LBPMobile — it's working but not smoothly.* ✨
