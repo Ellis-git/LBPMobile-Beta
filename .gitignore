@@ -1,0 +1,94 @@
+# Game files: never committed or distributed. Everyone brings their own copy of the game.
+eboot.bin
+*.elf
+*.self
+*.sprx
+*.prx
+*.pkg
+*.psarc
+*.farc
+sce_sys/
+sce_module/
+/game/
+/dumps/
+*.dmp
+
+# Saves and user data
+savedata/
+user/
+
+# Build output
+/out/
+/build/
+/dist/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+*.spv
+__pycache__/
+*.pyc
+
+# Logs and local leftovers
+*.log
+*.orig
+*.mp4
+
+# IDE and session-local
+.idea/
+.vscode/*
+# ... except the shared build tasks (ios/README.md)
+!.vscode/tasks.json
+!.vscode/settings.json
+
+# Build and runtime leftovers (from the Bloodborne port)
+/out
+pgo/
+perf.data
+vkd3d-proton.cache
+/*.spv
+/fsr4vk/
+fsr4_shaders/
+/benchmarks/
+
+# Created by the runtime at start
+input.ini
+# ... except the default controls the packages ship
+!packaging/input.ini
+lbppc.ini
+# A tester's switches (run.py); packaging/beta.env is the template the beta packages ship
+/beta.env
+bbport.ini
+frame_rate_history.txt
+/upscalers.ini
+
+# iOS cross-build output (ios/README.md): dependencies and intermediates are
+# rebuilt on the spot, never committed
+/ios-build/
+/ios/prefix/
+/ios/build-deps/
+/ios/stamps/
+/ios/smoke/build/
+
+# Android build outputs and NDK/sysroot intermediates (never committed)
+/android/build/
+/android/prefix/
+/android/host/
+/android/hostbuild/
+/android/prepared/
+/androidarm64/out/
+/androidarm64/prefix/
+*.apk
+
+# Third-party dependency source fetched for Android builds (not project source)
+/android/src/
+*.tar.gz
+
+# Per-arch/gpu build intermediates
+/gpu/*/build/
+/gpu/*/CMakeFiles/
+/gpu/*/out/
+*.cmake

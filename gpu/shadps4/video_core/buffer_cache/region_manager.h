@@ -1,0 +1,449 @@
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <utility>
+
+#include "lbp3_toggles.h"
+#include "common/adaptive_mutex.h"
+#include "common/types.h"
+#include "core/emulator_settings.h"
+#include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/page_manager.h"
+
+namespace VideoCore {
+
+#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+using LockType = Common::AdaptiveMutex;
+#else
+using LockType = std::mutex;
+#endif
+
+/**
+ * Allows tracking CPU and GPU modification of pages in a contigious virtual address region.
+ * Information is stored in bitsets for spacial locality and fast update of single pages.
+ */
+class RegionManager {
+public:
+    explicit RegionManager(PageManager* tracker_, VAddr cpu_addr_)
+        : tracker{tracker_}, cpu_addr{cpu_addr_},
+          readbacks_mode{EmulatorSettings.GetReadbacksMode()} {
+        cpu.Fill(true);
+        gpu.Fill(false);
+    }
+    explicit RegionManager() = default;
+
+    void SetCpuAddress(VAddr new_cpu_addr) {
+        cpu_addr = new_cpu_addr;
+    }
+
+    static constexpr Bounds GetBounds(u64 offset, u64 size) {
+        const u64 end_address = offset + size - 1;
+        return Bounds{
+            .start_word = offset / BYTES_PER_WORD,
+            .start_page = (offset) / BYTES_PER_PAGE,
+            .end_word = end_address / BYTES_PER_WORD,
+            .end_page = (end_address) / BYTES_PER_PAGE,
+        };
+    }
+
+    static constexpr std::pair<u64, u64> GetMasks(u64 start_page, u64 end_page) {
+        const u64 start_mask = ~u64{0} << (start_page & (PAGES_PER_WORD - 1));
+        const u64 end_mask = ~u64{0} >> (63 - (end_page & (PAGES_PER_WORD - 1)));
+        return std::make_pair(start_mask, end_mask);
+    }
+
+    static constexpr void IterateWords(Bounds bounds, auto&& func) {
+        const auto [start_word, start_page, end_word, end_page] = bounds;
+        const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
+        if (start_word == end_word) [[likely]] {
+            func(start_word, start_mask & end_mask);
+        } else {
+            func(start_word, start_mask);
+            for (s64 i = start_word + 1; i < end_word; ++i) {
+                func(i, ~0ULL);
+            }
+            func(end_word, end_mask);
+        }
+    }
+
+    static constexpr void IteratePages(u64 word, auto&& func) {
+        u64 offset{};
+        while (word != 0) {
+            const u64 empty_bits = std::countr_zero(word);
+            offset += empty_bits;
+            word >>= empty_bits;
+            const u64 set_bits = std::countr_one(word);
+            func(offset, set_bits);
+            word = set_bits < PAGES_PER_WORD ? (word >> set_bits) : 0;
+            offset += set_bits;
+        }
+    }
+
+    template <StateOp cpu_op, StateOp gpu_op, bool locked = true>
+    void ChangeRegionState(u64 offset, u64 size) {
+        auto bounds = GetBounds(offset, size);
+        if (!HasEffect<cpu_op, gpu_op>(bounds)) {
+            return;
+        }
+        bool update_watchers{};
+        RegionBits write_prot;
+        RegionBits read_prot;
+        Bounds watcher_bounds = MIN_BOUNDS;
+        if constexpr (locked) {
+            mutex.lock();
+        }
+        if constexpr (cpu_op == StateOp::Set) {
+            IterateWords(bounds, [&](u64 index, u64 mask) { CountWriteFaults(index, mask); });
+        }
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            update_watchers |= UpdateProtection<cpu_op, gpu_op>(write_prot, read_prot,
+                                                                watcher_bounds, index, mask, mask);
+        });
+        const auto write_op = GetPageOp<Type::CPU>(cpu_op);
+        const auto read_op = GetPageOp<Type::GPU>(gpu_op);
+        update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
+        if (update_watchers) {
+            tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
+                                                 write_op, read_op);
+        }
+        IterateWords(bounds,
+                     [&](u64 index, u64 mask) { UpdateState<cpu_op, gpu_op>(index, mask, mask); });
+        if constexpr (locked) {
+            mutex.unlock();
+        }
+    }
+
+    template <Type type, StateOp cpu_op, StateOp gpu_op, bool locked = true>
+    void ForEachModifiedRange(u64 offset, s64 size, auto&& func) {
+        auto bounds = GetBounds(offset, size);
+        if (!HasEffect<cpu_op, gpu_op, type>(bounds)) {
+            return;
+        }
+        auto& state = GetRegionBits<type>();
+        bool update_watchers{};
+        RegionBits write_prot;
+        RegionBits read_prot;
+        u64 start_page{};
+        u64 end_page{};
+        Bounds watcher_bounds = MIN_BOUNDS;
+        if constexpr (locked) {
+            mutex.lock();
+        }
+        if constexpr (cpu_op == StateOp::Clear) {
+            ExpireHotPages();
+        }
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 base_page = index * PAGES_PER_WORD;
+            const u64 word = state[index] & mask;
+            update_watchers |= UpdateProtection<cpu_op, gpu_op>(
+                write_prot, read_prot, watcher_bounds, index, CpuMask<cpu_op>(index, mask), mask);
+            IteratePages(word, [&](u64 pages_offset, u64 pages_size) {
+                if (end_page == base_page + pages_offset) {
+                    end_page += pages_size;
+                    return;
+                }
+                if (end_page) {
+                    func(cpu_addr + start_page * BYTES_PER_PAGE,
+                         (end_page - start_page) * BYTES_PER_PAGE);
+                }
+                start_page = base_page + pages_offset;
+                end_page = start_page + pages_size;
+            });
+        });
+        if (end_page) {
+            func(cpu_addr + start_page * BYTES_PER_PAGE, (end_page - start_page) * BYTES_PER_PAGE);
+        }
+        const auto write_op = GetPageOp<Type::CPU>(cpu_op);
+        const auto read_op = GetPageOp<Type::GPU>(gpu_op);
+        update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
+        if (update_watchers) {
+            tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
+                                                 write_op, read_op);
+        }
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            UpdateState<cpu_op, gpu_op>(index, CpuMask<cpu_op>(index, mask), mask);
+        });
+        if constexpr (locked) {
+            mutex.unlock();
+        }
+    }
+
+    /// lbp3: after a guest write fault, also unprotects the other pages of the window that
+    /// are protected for CPU writes and hold no GPU-modified data (see MarkFaultWindow).
+    void ExtendWriteFault(u64 offset, u64 size) {
+        const auto bounds = GetBounds(offset, size);
+        bool update_watchers{};
+        RegionBits write_prot;
+        RegionBits read_prot;
+        Bounds watcher_bounds = MIN_BOUNDS;
+        std::scoped_lock lk{mutex};
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 cpu_mask = mask & ~gpu[index];
+            update_watchers |= UpdateProtection<StateOp::Set, StateOp::None>(
+                write_prot, read_prot, watcher_bounds, index, cpu_mask, cpu_mask);
+        });
+        if (update_watchers) {
+            tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
+                                                 PageOp::Untrack, PageOp::None);
+        }
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 cpu_mask = mask & ~gpu[index];
+            UpdateState<StateOp::Set, StateOp::None>(index, cpu_mask, cpu_mask);
+        });
+    }
+
+    template <Type type>
+    bool IsRegionModified(u64 offset, u64 size) noexcept {
+        const auto& state = GetRegionBits<type>();
+        const auto [start_word, start_page, end_word, end_page] = GetBounds(offset, size);
+        const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
+        if (start_word == end_word) [[likely]] {
+            return state[start_word] & (start_mask & end_mask);
+        } else {
+            if (state[start_word] & start_mask) {
+                return true;
+            }
+            for (s64 i = start_word + 1; i < end_word; ++i) {
+                if (state[i]) {
+                    return true;
+                }
+            }
+            return state[end_word] & end_mask;
+        }
+    }
+
+    void Lock(const Bounds& bounds) noexcept {
+        mutex.lock();
+    }
+
+    void Unlock(const Bounds& bounds) noexcept {
+        mutex.unlock();
+    }
+
+private:
+    template <StateOp op>
+    constexpr static u64 Apply(u64 word, u64 mask) {
+        if constexpr (op == StateOp::Clear) {
+            return word &= ~mask;
+        } else if constexpr (op == StateOp::Set) {
+            return word |= mask;
+        } else {
+            static_assert(false);
+        }
+    }
+
+    template <StateOp cpu_op, StateOp gpu_op>
+    constexpr bool UpdateProtection(RegionBits& write_prot, RegionBits& read_prot, Bounds& bounds,
+                                    u64 index, u64 cpu_mask, u64 mask) {
+        u64 prot_word = 0;
+        if constexpr (cpu_op != StateOp::None) {
+            const u64 prev = cpu[index];
+            const u64 next = Apply<cpu_op>(prev, cpu_mask);
+            write_prot[index] = (next ^ prev) & cpu_mask;
+            prot_word |= write_prot[index];
+        }
+        if constexpr (gpu_op != StateOp::None) {
+            const u64 prev = gpu[index];
+            const u64 next = Apply<gpu_op>(prev, mask);
+            read_prot[index] = (next ^ prev) & mask;
+            prot_word |= read_prot[index];
+        }
+        if (prot_word) {
+            if (index <= bounds.start_word) {
+                bounds.start_word = index;
+                bounds.start_page = std::countr_zero(prot_word);
+            }
+            if (index >= bounds.end_word) {
+                bounds.end_word = index;
+                bounds.end_page = PAGES_PER_WORD - std::countl_zero(prot_word) - 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    template <StateOp cpu_op, StateOp gpu_op>
+    constexpr void UpdateState(u64 index, u64 cpu_mask, u64 mask) {
+        const u64 summary_bit = u64{1} << index;
+        if constexpr (cpu_op != StateOp::None) {
+            cpu[index] = Apply<cpu_op>(cpu[index], cpu_mask);
+            cpu.set_summary =
+                cpu[index] ? (cpu.set_summary | summary_bit) : (cpu.set_summary & ~summary_bit);
+            cpu.clear_summary = cpu[index] != ~u64{0} ? (cpu.clear_summary | summary_bit)
+                                                      : (cpu.clear_summary & ~summary_bit);
+        }
+        if constexpr (gpu_op != StateOp::None) {
+            gpu[index] = Apply<gpu_op>(gpu[index], mask);
+            gpu.set_summary =
+                gpu[index] ? (gpu.set_summary | summary_bit) : (gpu.set_summary & ~summary_bit);
+            gpu.clear_summary = gpu[index] != ~u64{0} ? (gpu.clear_summary | summary_bit)
+                                                      : (gpu.clear_summary & ~summary_bit);
+        }
+    }
+
+    template <StateOp cpu_op, StateOp gpu_op, Type iter_type = Type::None>
+    constexpr bool HasEffect(const Bounds& bounds) const noexcept {
+        const auto [start_mask, end_mask] = GetMasks(bounds.start_page, bounds.end_page);
+        const u64 interior_mask = (u64{1} << bounds.end_word) - (u64{2} << bounds.start_word);
+
+        const auto any_set = [&](const RegionBits& state) -> bool {
+            if (bounds.start_word == bounds.end_word) {
+                const u64 mask = start_mask & end_mask;
+                return state[bounds.start_word] & mask;
+            }
+            return (state[bounds.start_word] & start_mask) || (state[bounds.end_word] & end_mask) ||
+                   (state.set_summary & interior_mask);
+        };
+
+        const auto any_clear = [&](const RegionBits& state) -> bool {
+            if (bounds.start_word == bounds.end_word) {
+                const u64 mask = start_mask & end_mask;
+                return (state[bounds.start_word] & mask) != mask;
+            }
+            return (state[bounds.start_word] & start_mask) != start_mask ||
+                   (state[bounds.end_word] & end_mask) != end_mask ||
+                   (state.clear_summary & interior_mask);
+        };
+
+        if constexpr (iter_type == Type::CPU) {
+            if (any_set(cpu)) {
+                return true;
+            }
+        } else if constexpr (cpu_op == StateOp::Set) {
+            if (any_clear(cpu)) {
+                return true;
+            }
+        } else if constexpr (cpu_op == StateOp::Clear) {
+            if (any_set(cpu)) {
+                return true;
+            }
+        }
+
+        if constexpr (iter_type == Type::GPU) {
+            return any_set(gpu);
+        } else if constexpr (gpu_op == StateOp::Set) {
+            return any_clear(gpu);
+        } else if constexpr (gpu_op == StateOp::Clear) {
+            return any_set(gpu);
+        } else {
+            return false;
+        }
+    }
+
+    template <Type type>
+        requires(std::popcount(std::to_underlying(type)) == 1)
+    constexpr PageOp GetPageOp(StateOp state_op) {
+        if constexpr (type == Type::CPU) {
+            if (state_op == StateOp::Set) {
+                return PageOp::Untrack;
+            } else if (state_op == StateOp::Clear) {
+                return PageOp::Track;
+            }
+        } else if (type == Type::GPU && readbacks_mode == GpuReadbacksMode::Precise) {
+            if (state_op == StateOp::Set) {
+                return PageOp::Track;
+            } else if (state_op == StateOp::Clear) {
+                return PageOp::Untrack;
+            }
+        }
+        return PageOp::None;
+    }
+
+    template <Type type>
+        requires(std::popcount(std::to_underlying(type)) == 1)
+    RegionBits& GetRegionBits() noexcept {
+        if constexpr (type == Type::CPU) {
+            return cpu;
+        } else if constexpr (type == Type::GPU) {
+            return gpu;
+        }
+    }
+
+    // lbp3: pages the guest writes again and again (per-frame constants, skinning output)
+    // cost a protection fault in the writing thread plus a protection change on every upload.
+    // After HotFaults faults a page stays writable and counts as always CPU modified, so it is
+    // uploaded on every use instead. The set is rebuilt every HotPeriod. Opt-in
+    // (LBP3_HOT_PAGES=1): in the GoW3 test scene the set grew to ~14k pages (56 MB), each
+    // re-uploaded on every binding, which cost far more than the faults.
+    static bool HotPagesEnabled() {
+        static const bool enabled = [] {
+            const char* env = std::getenv("LBP3_HOT_PAGES");
+            return env && env[0] == '1';
+        }();
+        return enabled && !Lbp3Toggle::Disabled(Lbp3Toggle::HotPages);
+    }
+    static constexpr u8 HotFaults = 2;
+    static constexpr auto HotPeriod = std::chrono::seconds(20);
+
+    /// Counts write faults: pages becoming CPU modified while protected (cpu bit clear).
+    void CountWriteFaults(u64 index, u64 mask) {
+        u64 faulted = ~cpu[index] & mask;
+        if (faulted == 0) {
+            return;
+        }
+        Lbp3Stats::tracker_faults.fetch_add(std::popcount(faulted), std::memory_order_relaxed);
+        if (!HotPagesEnabled()) {
+            return;
+        }
+        while (faulted) {
+            const u64 bit = std::countr_zero(faulted);
+            faulted &= faulted - 1;
+            const u64 page = index * PAGES_PER_WORD + bit;
+            if (write_faults[page] < HotFaults) {
+                ++write_faults[page];
+                continue;
+            }
+            if (!(hot[index] & (u64{1} << bit))) {
+                if (num_hot == 0) {
+                    hot_since = std::chrono::steady_clock::now();
+                }
+                hot[index] |= u64{1} << bit;
+                ++num_hot;
+                Lbp3Stats::hot_pages.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    /// Re-protects the hot pages (on this upload) once the period is over.
+    void ExpireHotPages() {
+        if (num_hot == 0) {
+            return;
+        }
+        if (!HotPagesEnabled() || std::chrono::steady_clock::now() - hot_since > HotPeriod) {
+            Lbp3Stats::hot_pages.fetch_sub(num_hot, std::memory_order_relaxed);
+            hot.fill(0);
+            write_faults.fill(0);
+            num_hot = 0;
+        }
+    }
+
+    /// Mask of the pages a CPU state change applies to: clears skip hot pages.
+    template <StateOp cpu_op>
+    u64 CpuMask(u64 index, u64 mask) const {
+        if constexpr (cpu_op == StateOp::Clear) {
+            return num_hot != 0 ? mask & ~hot[index] : mask;
+        }
+        return mask;
+    }
+
+    std::array<u8, NUM_REGION_PAGES> write_faults{};
+    std::array<u64, NUM_REGION_WORDS> hot{};
+    u32 num_hot = 0;
+    std::chrono::steady_clock::time_point hot_since{};
+
+    PageManager* tracker;
+    VAddr cpu_addr{};
+    u32 readbacks_mode;
+    RegionBits cpu;
+    RegionBits gpu;
+    LockType mutex;
+};
+
+} // namespace VideoCore

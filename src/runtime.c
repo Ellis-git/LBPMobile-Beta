@@ -1,0 +1,362 @@
+/* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
+#define _CRT_RAND_S
+#include "runtime.h"
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+#include "cpu/bbcpu.h"
+#endif
+#include "gpu/bbgpu.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include <pthread.h>
+
+typedef struct {
+    union { GuestCallback plain; void (ABI *with_arg)(void *); } callback;
+    void *argument, *dso;
+    int with_arg, active;
+} ExitHandler;
+static ExitHandler *handlers;
+static size_t handler_count, handler_capacity, calls_init, calls_atexit, calls_cxa;
+static uint64_t capabilities;
+static _Atomic size_t guards_acquired, guards_released;
+static uint64_t stack_canary;
+static _Atomic size_t memory_calls;
+/* Dynamic TLS of linked modules: module IDs 2..7 (1 is the eboot's static TLS). */
+#define TLS_MODULES 8
+static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
+static _Thread_local unsigned char *tls_blocks[TLS_MODULES];
+static void *process_param;
+void runtime_set_procparam(void *param) { process_param=param; }
+static ABI void *guest_procparam(void) { return process_param; }
+static void **application_heap_api;
+static ABI void guest_set_heap_api(void **api) {
+    application_heap_api=api;
+    puts("Runtime: application heap API registered");
+}
+void **runtime_application_heap_api(void) { return application_heap_api; }
+void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
+    if (module<2 || module>=TLS_MODULES) { fputs("STOP: unsupported TLS module id\n",stderr); exit(21); }
+    tls_modules[module].data=data; tls_modules[module].filesz=filesz; tls_modules[module].memsz=memsz;
+}
+void runtime_set_libc_tls(const void *data, uint64_t filesz, uint64_t memsz) { runtime_set_module_tls(2,data,filesz,memsz); }
+static ABI void *guest_tls_get_addr(const uint64_t *index) {
+    if (!index || index[0]<2 || index[0]>=TLS_MODULES || !tls_modules[index[0]].data || index[1]>=tls_modules[index[0]].memsz) {
+        fputs("STOP: unsupported TLS module/offset\n",stderr); exit(21);
+    }
+    unsigned char **block=&tls_blocks[index[0]];
+    if (!*block) {
+        *block=runtime_low_calloc(1,tls_modules[index[0]].memsz);
+        if (!*block) { fputs("Cannot allocate module TLS\n",stderr); exit(1); }
+        memcpy(*block,tls_modules[index[0]].data,tls_modules[index[0]].filesz);
+    }
+    return *block+index[1];
+}
+
+void runtime_start(uint64_t flags) {
+    capabilities = flags;
+    if (!(flags & 1)) return;
+#ifdef _WIN32
+    unsigned int halves[2];
+    if (rand_s(&halves[0]) || rand_s(&halves[1])) { fputs("Cannot initialize stack canary\n", stderr); exit(1); }
+    memcpy(&stack_canary, halves, sizeof(stack_canary));
+#else
+    FILE *random = fopen("/dev/urandom", "rb");
+    if (!random || fread(&stack_canary, sizeof(stack_canary), 1, random) != 1) {
+        fputs("Cannot initialize stack canary\n", stderr); exit(1);
+    }
+    fclose(random);
+#endif
+    stack_canary &= ~UINT64_C(255);
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+    /* bbcpu's JIT initializes itself on first translated block; the interpreter path
+     * (BB_NO_JIT=1 on iOS, BB_JIT=0) runs the same code through bbcpu_step. No host
+     * init call is needed — linking libbbcpu is what enables ARM64 guest execution. */
+    printf("Runtime: arm64 guest execution via bbcpu (%s)\n",
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+           "interpreter (iOS W^X: no JIT)"
+#else
+           "bbcpu JIT"
+#endif
+    );
+#endif
+}
+void runtime_report(void) {
+    printf("Runtime: _init_env=%zu, atexit=%zu, __cxa_atexit=%zu, registered handlers=%zu\n",
+           calls_init, calls_atexit, calls_cxa, handler_count);
+    printf("Runtime: static guards acquired=%zu, released=%zu\n", (size_t)guards_acquired, (size_t)guards_released);
+    runtime_thread_report();
+    runtime_mutex_report();
+    runtime_rwlock_report();
+    runtime_sema_report();
+    runtime_content_report();
+    runtime_memory_report();
+    runtime_ajm_report();
+    runtime_audio_report();
+    runtime_pad_report();
+    runtime_savedata_report();
+    runtime_file_report();
+    printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
+}
+static ABI void init_env(void) {
+    /* prepare.py verified the supplied libc export consists of exactly C3. */
+    ++calls_init;
+    puts("Runtime: _init_env returned (verified libc implementation: RET)");
+}
+static pthread_mutex_t handler_lock = PTHREAD_MUTEX_INITIALIZER;
+static int register_handler(ExitHandler value) {
+    pthread_mutex_lock(&handler_lock);
+    if (handler_count == handler_capacity) {
+        size_t capacity = handler_capacity ? handler_capacity * 2 : 64;
+        ExitHandler *next = capacity > 1024 * 1024 ? NULL : runtime_low_realloc(handlers, capacity * sizeof(*handlers));
+        if (!next) { pthread_mutex_unlock(&handler_lock); return -1; }
+        handlers = next; handler_capacity = capacity;
+    }
+    value.active = 1; handlers[handler_count++] = value;
+    pthread_mutex_unlock(&handler_lock);
+    return 0;
+}
+static ABI int guest_atexit(GuestCallback callback) {
+    if (!callback) return -1;
+    ++calls_atexit;
+    return register_handler((ExitHandler){.callback.plain=callback});
+}
+static ABI int guest_cxa_atexit(void (ABI *callback)(void *), void *argument, void *dso) {
+    if (!callback) return -1;
+    ++calls_cxa;
+    return register_handler((ExitHandler){.callback.with_arg=callback, .argument=argument, .dso=dso, .with_arg=1});
+}
+void runtime_finalize(void *dso) {
+    /* Mark before invoking: repeated or recursive finalization cannot run twice.
+       Restart at the end to include handlers registered by a destructor. */
+    for (;;) {
+        pthread_mutex_lock(&handler_lock);
+        size_t i = handler_count;
+        while (i && (!handlers[i-1].active || (dso && handlers[i-1].dso != dso))) --i;
+        if (!i) { pthread_mutex_unlock(&handler_lock); return; }
+        ExitHandler handler = handlers[i-1]; handlers[i-1].active = 0;
+        pthread_mutex_unlock(&handler_lock);
+        if (handler.with_arg) {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+            if (bbcpu_is_guest((uintptr_t)handler.callback.with_arg)) {
+                const uint64_t args[1] = {(uint64_t)(uintptr_t)handler.argument};
+                (void)bbcpu_call((uintptr_t)handler.callback.with_arg, 1, args);
+            } else
+#endif
+                handler.callback.with_arg(handler.argument);
+        } else {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+            if (bbcpu_is_guest((uintptr_t)handler.callback.plain))
+                (void)bbcpu_call((uintptr_t)handler.callback.plain, 0, NULL);
+            else
+#endif
+                handler.callback.plain();
+        }
+    }
+}
+static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
+static _Atomic uint32_t next_guard_owner=1;
+static _Thread_local uint32_t guard_owner;
+static ABI int guard_acquire(uint64_t *guard) {
+    _Atomic uint64_t *state = (_Atomic uint64_t *)guard;
+    /* Dump libc uses the low byte for completion and the dword at +4 as lock.
+       The lock word holds a per-thread owner tag so recursion is detectable. */
+    if (!guard_owner) guard_owner = atomic_fetch_add(&next_guard_owner, 1);
+    for (;;) {
+        uint64_t expected = 0;
+        if (atomic_load_explicit(state, memory_order_acquire) & 1) return 0;
+        if (atomic_compare_exchange_strong_explicit(state, &expected, (uint64_t)guard_owner << 32,
+                                                    memory_order_acq_rel, memory_order_acquire)) break;
+        if (expected & 1) return 0;
+        if ((uint32_t)(expected >> 32) == guard_owner) {
+            fputs("STOP: recursive/concurrent static initialization is not supported yet\n", stderr);
+            exit(21);
+        }
+        sched_yield(); /* another thread is running the initializer */
+    }
+    atomic_fetch_add(&guards_acquired, 1);
+    return 1;
+}
+static ABI void guard_release(uint64_t *guard) {
+    atomic_store_explicit((_Atomic uint64_t *)guard, 1, memory_order_release);
+    atomic_fetch_add(&guards_released, 1);
+}
+static ABI void guard_abort(uint64_t *guard) {
+    atomic_fetch_and_explicit((_Atomic uint64_t *)guard, UINT64_C(0xffffffff), memory_order_release);
+}
+static ABI __attribute__((noreturn)) void stack_fail(void) {
+    /* The guest function whose canary was overwritten called this: its return address says which. */
+    fprintf(stderr, "STOP: guest stack protector detected corruption (called from %p)\n", __builtin_return_address(0));
+    fflush(stderr);
+    _Exit(22);
+}
+static ABI void *guest_memset(void *dst, int value, size_t size) {
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memset(dst, value, size);
+}
+/* LBPPC_ARENA_CHECK=1 (diagnostics, LBP3 1.28): copies into LBP3's scratch arena (base at guest
+   0x80118ffc0, bump offset at 0x80118ffc8) above its current allocation point: memory handed out before
+   the arena was last reset, i.e. a job that outlived its frame. */
+static void arena_check(const void *dst, size_t size, void *caller) {
+    static int on=-1;
+    if (on<0) on=getenv("LBPPC_ARENA_CHECK")!=NULL;
+    if (!on || !size) return;
+    static atomic_int dumped;
+    if (*(volatile uint64_t *)(uintptr_t)0x801190070ull && !atomic_exchange(&dumped,1)) {
+        const uint64_t *d=(const uint64_t *)(uintptr_t)0x801190010ull;
+        for (int i=0; i<0x200/8; i+=4)
+            fprintf(stderr,"LAYOUT +%03x: %016llx %016llx %016llx %016llx\n",i*8,(unsigned long long)d[i],(unsigned long long)d[i+1],
+                    (unsigned long long)d[i+2],(unsigned long long)d[i+3]);
+    }
+    uint64_t base=*(volatile uint64_t *)(uintptr_t)0x80118ffc0ull;
+    uint32_t used=*(volatile uint32_t *)(uintptr_t)0x80118ffc8ull, limit=*(volatile uint32_t *)(uintptr_t)0x80118ffd0ull;
+    uint64_t at=(uint64_t)(uintptr_t)dst;
+    if (!base || at<base || at>=base+limit || at+size<=base+used) return;
+    static atomic_long reported;
+    if (atomic_fetch_add(&reported,1)>=200) return;
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC,&now);
+    fprintf(stderr,"ARENA [t=%lld.%06ld] copy of %zu bytes to arena+0x%llx, allocated only up to +0x%x (caller %p, thread %p)\n",
+            (long long)now.tv_sec,now.tv_nsec/1000,size,(unsigned long long)(at-base),used,caller,(void *)pthread_self());
+}
+/* LBPPC_NAN_MEMCPY=1 (diagnostics): copies whose source holds the default NaN (0x7fc00000) at a 4-byte
+   boundary, with the guest code that made them (image offsets; lbppc_image_base is set by the loader). */
+uintptr_t lbppc_image_base;
+volatile int lbppc_nan_armed;
+static void nan_check(const void *dst, const void *src, size_t size, void *caller) {
+    static int on=-1;
+    if (on<0) on=getenv("LBPPC_NAN_MEMCPY")!=NULL;
+    if (!on || size<4 || size>(1u<<20) || ((uintptr_t)src&3)) return;
+    const uint32_t *w=(const uint32_t *)src;
+    size_t i=0;
+    for (; i<size/4 && w[i]!=0x7fc00000u; ++i) {}
+    if (i==size/4) return;
+    /* Copies seen before lbppc_nan_armed (set at LBPPC_UNCAP_TRIGGER) are learnt: only new ones print after. */
+    static uint64_t seen[4096]; static atomic_int nseen;
+    const uint64_t key=((uint64_t)(uintptr_t)caller*0x9e3779b97f4a7c15ull)^((uint64_t)(uintptr_t)src<<7)^(i*4);
+    int known=0;
+    for (int k=0,n=atomic_load(&nseen); k<n && k<4096; ++k) if (seen[k]==key) { known=1; break; }
+    if (!lbppc_nan_armed) { if (!known) { int k=atomic_fetch_add(&nseen,1); if (k<4096) seen[k]=key; } return; }
+    if (known) return;
+    static atomic_long reported;
+    if (atomic_fetch_add(&reported,1)>=60) return;
+    const uintptr_t base=lbppc_image_base;
+    uintptr_t g[6]={0}; int ng=0;
+    const uintptr_t *sp=(const uintptr_t *)__builtin_frame_address(0);
+    for (int k=0; k<256 && ng<6; ++k) if (base && sp[k]-base<0x2000000) g[ng++]=sp[k]-base;
+    fprintf(stderr,"NANCOPY %zu bytes %p -> %p, NaN at +0x%zx, caller g%llx, stack g%llx g%llx g%llx g%llx g%llx\n",size,src,dst,i*4,
+            (unsigned long long)((uintptr_t)caller-base),(unsigned long long)g[1],(unsigned long long)g[2],(unsigned long long)g[3],
+            (unsigned long long)g[4],(unsigned long long)g[5]);
+}
+/* LBP3 60 fps (F62d RING60, from LittleBigPlanet 3 PC, merge step X1): one destination whose guest memcpy is handed to a
+ * hook (the Popit cursor point set, runtime_lbp3_mouse.c); 0 = off (one compare per memcpy). */
+void (*volatile lbp3_memcpy_watch)(void *dst, const void *src, size_t size);
+volatile uintptr_t lbp3_memcpy_watch_dst;
+static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
+    arena_check(dst,size,__builtin_return_address(0));
+    nan_check(dst,src,size,__builtin_return_address(0));
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    if ((uintptr_t)dst == lbp3_memcpy_watch_dst && lbp3_memcpy_watch) { lbp3_memcpy_watch(dst, src, size); return dst; }
+    return memcpy(dst, src, size);
+}
+static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memmove(dst, src, size);
+}
+static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);
+}
+static ABI size_t guest_strlen(const char *text) { return strlen(text); }
+static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
+    printf("Runtime: guest requested exit(%d)\n", status);
+    runtime_finalize(NULL);
+    runtime_report();
+    exit(status);
+}
+uintptr_t runtime_resolve(const char *name, int is_data) {
+    if (!(capabilities & 1)) return 0;
+    if (is_data) {
+        static int32_t need_libc_internal = 1; /* SDK marker variable referenced by Fios2 */
+        if (!strcmp(name, "f7uOxY9mM1U#p#J")) return (uintptr_t)&stack_canary;
+        if (!strcmp(name, "ZT4ODD2Ts9o#libSceLibcInternal")) return (uintptr_t)&need_libc_internal;
+        return 0;
+    }
+    /* Exact scoped imports for CUSA03173; the suffix identifies library/module. */
+    if (!strcmp(name, "bzQExy189ZI#q#q")) return (uintptr_t)init_env;
+    if (!strcmp(name, "8G2LB+A3rzg#q#q")) return (uintptr_t)guest_atexit;
+    if (!strcmp(name, "tsvEmnenz48#q#q")) return (uintptr_t)guest_cxa_atexit;
+    if (!strcmp(name, "uMei1W9uyNo#q#q")) return (uintptr_t)guest_libc_exit;
+    /* Not imported by the current eboot, exposed for ABI tests/future use. */
+    if (!strcmp(name, "H2e8t5ScQGc#q#q")) return (uintptr_t)guest_finalize;
+    if (!strcmp(name, "3GPpjQdAMTw#q#q")) return (uintptr_t)guard_acquire;
+    if (!strcmp(name, "9rAeANT2tyE#q#q")) return (uintptr_t)guard_release;
+    if (!strcmp(name, "2emaaluWzUw#q#q")) return (uintptr_t)guard_abort;
+    if (!strcmp(name, "Ou3iL1abvng#p#J")) return (uintptr_t)stack_fail;
+    if (!strcmp(name, "8zTFvBIAIN8#q#q")) return (uintptr_t)guest_memset;
+    if (!strcmp(name, "Q3VBxCXhUHs#q#q")) return (uintptr_t)guest_memcpy;
+    if (!strcmp(name, "+P6FRGH4LfA#q#q")) return (uintptr_t)guest_memmove;
+    if (!strcmp(name, "DfivPArhucg#q#q")) return (uintptr_t)guest_memcmp;
+    if (!strcmp(name, "j4ViWNHEgww#q#q")) return (uintptr_t)guest_strlen;
+    if (!strcmp(name, "vNe1w4diLCs#p#J")) return (uintptr_t)guest_tls_get_addr;
+    if (!strcmp(name, "959qrazPIrg#p#J")) return (uintptr_t)guest_procparam;
+    if (!strcmp(name, "p5EcQeEeJAE#p#J")) return (uintptr_t)guest_set_heap_api;
+    uintptr_t mutex = runtime_mutex_resolve(name);
+    if (mutex) return mutex;
+    uintptr_t thread = runtime_thread_resolve(name);
+    if (thread) return thread;
+    uintptr_t content=runtime_content_resolve(name);
+    if (content) return content;
+    uintptr_t timer = runtime_time_resolve(name);
+    if (timer) return timer;
+    uintptr_t sema = runtime_sema_resolve(name);
+    if (sema) return sema;
+    uintptr_t rwlock = runtime_rwlock_resolve(name);
+    if (rwlock) return rwlock;
+    uintptr_t memory = runtime_memory_resolve(name);
+    if (memory) return memory;
+    uintptr_t kernel = runtime_kernel_resolve(name);
+    if (kernel) return kernel;
+    uintptr_t services = runtime_services_resolve(name);
+    if (services) return services;
+    uintptr_t ajm = runtime_ajm_resolve(name);
+    if (ajm) return ajm;
+    uintptr_t videodec = runtime_videodec_resolve(name);
+    if (videodec) return videodec;
+    uintptr_t audio = runtime_audio_resolve(name);
+    if (audio) return audio;
+    uintptr_t pad = runtime_pad_resolve(name);
+    if (pad) return pad;
+    uintptr_t rtc = runtime_rtc_resolve(name);
+    if (rtc) return rtc;
+    uintptr_t save = runtime_savedata_resolve(name);
+    if (save) return save;
+    uintptr_t file = runtime_file_resolve(name);
+    if (file) return file;
+    uintptr_t extra = runtime_extra_resolve(name);
+    if (extra) return extra;
+    return bbgpu_resolve(name);
+}
+static const struct { const char *nid, *symbol; } import_names[]={
+#include "import_names.inc"
+};
+/* Symbol name for a scoped NID (NID#library#module), or NULL when the table has no name for it. Matched by
+ * the NID alone: the table's scopes are Bloodborne's, and its runtime exports have no scope. */
+const char *runtime_symbol(const char *nid) {
+    const char *hash=strchr(nid,'#');
+    size_t length=hash ? (size_t)(hash-nid) : strlen(nid);
+    for (size_t i=0;i<sizeof(import_names)/sizeof(*import_names);++i) {
+        const char *entry=import_names[i].nid;
+        if (!strncmp(entry,nid,length) && (entry[length]=='#' || !entry[length])) return import_names[i].symbol;
+    }
+    return NULL;
+}
+/* Same symbol name means same contract whether imported from libkernel or
+ * libScePosix, so newer modules resolve by name through runtime_symbol. */
+uintptr_t runtime_lookup(const RuntimeExport *table,size_t count,const char *nid) {
+    const char *symbol=runtime_symbol(nid);
+    if (!symbol) return 0;
+    for (size_t i=0;i<count;++i) if (!strcmp(symbol,table[i].name)) return (uintptr_t)table[i].function;
+    return 0;
+}
+const char *runtime_import_name(const char *name) {
+    const char *symbol=runtime_symbol(name);
+    return symbol ? symbol : "name not resolved; see analysis.json import_name_hints";
+}

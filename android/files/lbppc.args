@@ -1,0 +1,9 @@
+/data/local/tmp/lbppc/out/boot-linked.bin
+--content-profile
+/data/local/tmp/lbppc/out/content.bin
+--app0
+/data/local/tmp/lbppc/game
+--user
+/data/data/com.lbpmobile.lbp3/files/user
+--timeout
+0
