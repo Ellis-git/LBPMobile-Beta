@@ -52,7 +52,6 @@ Grab the latest release from the [Releases](../../releases) page:
 1. **An Android phone or tablet**, Android 8.0 or newer, arm64-v8a (most phones from 2017+).
 2. **A file manager with root-free access** — the app asks for "All files access" permission on first run. Any file manager works for extracting the game.
 3. **Your own copy of LittleBigPlanet 3 v1.28** — the game files (a `PSARC`/`eboot.bin` set) from the US (CUSA00473) or EU (CUSA00063) disc/PSN package, updated to version 1.28.
-4. **A zip/unzip tool** — ZArchiver, RAR, or your file manager's built-in extraction.
 
 ## Steps
 
