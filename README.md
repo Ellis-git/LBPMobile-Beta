@@ -1,6 +1,7 @@
 <p align="center">
   <img src="launcher/assets/lbpm.png" alt="LBPMobile" width="480">
 </p>
+---
 
 **LittleBigPlanet 3 on Android — a fork of [LBPPC](https://github.com/emurphy04/LBPPC).**
 
