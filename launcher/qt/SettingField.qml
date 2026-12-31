@@ -28,6 +28,9 @@ ColumnLayout {
         model: root.field.options || []
         textRole: "label"
         valueRole: "value"
+        // A free-chosen value (e.g. a #rrggbb button colour) is not in the preset list;
+        // show it instead of an empty box.
+        displayText: currentIndex >= 0 ? currentText : String(root.current || "")
         currentIndex: {
             let options = root.field.options || []
             for (let i = 0; i < options.length; ++i)

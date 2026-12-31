@@ -50,6 +50,8 @@ ApplicationWindow {
     }
     property bool uiGradientActive: uiButtonGradientName !== "none"
     function uiButtonSolidColour(name) {
+        // A free-chosen #rrggbb from the Appearance tab's colour dialog.
+        if (/^#[0-9a-fA-F]{3,8}$/.test(String(name))) return String(name)
         if (name === "lime") return "#a6cf39"
         if (name === "blue") return "#2462ad"
         if (name === "teal") return "#17a886"
@@ -390,10 +392,6 @@ ApplicationWindow {
                     spacing: 6
                     LauncherButton { text: "Play"; primary: true; Layout.fillWidth: true; onClicked: launcher.play() }
                     LauncherButton { text: "Saves"; Layout.fillWidth: true; onClicked: saveManagerDialog.open() }
-                    LauncherButton {
-                        text: "Discord"; visible: window.width >= 550; Layout.fillWidth: true
-                        onClicked: launcher.openLink("https://discord.gg/YqfBQCU4vc")
-                    }
                     LauncherButton { text: "Report"; Layout.fillWidth: true; onClicked: reportDialog.open() }
                     LauncherButton { text: "Log"; Layout.fillWidth: true; onClicked: logDialog.open() }
                 }
@@ -735,10 +733,22 @@ ApplicationWindow {
                     wrapMode: Text.WordWrap
                     horizontalAlignment: Text.AlignHCenter
                 }
-                LauncherButton {
-                    text: "Join the Discord"
+                // The Join-Discord artwork stands in for the old text button (open on tap).
+                Image {
+                    id: joinDiscordArt
+                    source: "qrc:/joindiscord_nobg.png"
+                    sourceSize.width: 640
+                    sourceSize.height: 360
                     Layout.alignment: Qt.AlignHCenter
-                    onClicked: launcher.openLink("https://discord.gg/YqfBQCU4vc")
+                    Layout.preferredWidth: Math.min(friendsRoot.width - 32, 340)
+                    Layout.preferredHeight: width * 9 / 16
+                    fillMode: Image.PreserveAspectFit
+                    mipmap: true
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: PointingHandCursor
+                        onClicked: launcher.openLink("https://discord.gg/YqfBQCU4vc")
+                    }
                 }
             }
         }
@@ -859,6 +869,29 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                 }
+                // Free colour choose: any button colour at all, not just the presets above.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    LauncherButton {
+                        text: "Free colour..."
+                        onClicked: colorDialog.open()
+                    }
+                    Rectangle {
+                        Layout.preferredWidth: 56
+                        Layout.preferredHeight: 34
+                        radius: 6
+                        color: window.uiButtonColor
+                        border.color: window.uiMutedTextColor
+                        border.width: 1
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: "Pick any colour for the buttons. Presets above overwrite it."
+                        color: window.uiMutedTextColor
+                        wrapMode: Text.WordWrap
+                    }
+                }
             }
         }
     }
@@ -949,6 +982,16 @@ ApplicationWindow {
         id: folderDialog
         title: "Choose a folder"
         onAccepted: launcher.setFolder(window.folderKey, selectedFolder)
+    }
+    // Free colour choose (Appearance tab): any #rrggbb for the buttons; a preset above
+    // overwrites it, and picking one here turns the gradient off like the presets do.
+    Dialogs.ColorDialog {
+        id: colorDialog
+        title: "Free button colour"
+        onAccepted: {
+            launcher.setValue("launcher_button_gradient", "none")
+            launcher.setValue("launcher_button_color", String(selectedColor))
+        }
     }
     BindingDialog { id: bindingDialog }
     Dialog {
